@@ -2,6 +2,16 @@
 
 本项目遵循语义化版本规范（Semantic Versioning）。
 
+## [v1.1.1] - 2026-12-04
+
+### 🐛 修复与优化
+- **会话标题与绑定项目名对齐 Antigravity 左侧栏**：
+  - 后端 `analytics.py` 新增对 Antigravity 本地只读数据库 `~/.gemini/antigravity/conversation_summaries.db` 与 `~/.gemini/config/projects/*.json` 的直接解析（5 秒 TTL 轻量缓存，SQLite 只读 URI 模式不锁库），修复 MCP 环境下因缺少 Language Server 凭据导致所有会话回退显示首条提示词与「未绑定项目」的问题。
+  - 完整还原用户在 Antigravity 左侧栏看到的官方会话标题（含手动重命名后的标题）以及真实所属项目名（优先按 `project_id` 映射项目名称，回退解析 `workspace_uris`），同步生效于「洞察」统计表、项目筛选胶囊、「上下文」会话切换器与「编队」视图。
+  - 保留原有 Language Server（`GetAllCascadeTrajectories`）数据合并逻辑作为实时补充，兼顾离线/MCP 场景与实时状态。
+
+---
+
 ## [v1.1.0] - 2026-11-27
 
 ### ✨ 新增功能

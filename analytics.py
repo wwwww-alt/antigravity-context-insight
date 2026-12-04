@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -12,6 +13,8 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
+CONVERSATION_DB = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
+PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 
 SUBAGENT_CREATED_RE = re.compile(
     r"Created the following subagent:\s*(\{[\s\S]*?\})", re.MULTILINE
@@ -95,21 +98,111 @@ def _extract_project_name(workspaces: list[dict[str, Any]] | None) -> tuple[str,
     return ("未绑定项目", "__unbound__")
 
 
-def _fetch_ls_trajectories() -> dict[str, dict[str, Any]]:
-    data = _ls_post("GetAllCascadeTrajectories", {}, ttl=15.0)
-    if not data or not isinstance(data.get("trajectorySummaries"), dict):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
-    for cid, meta in data["trajectorySummaries"].items():
-        if not isinstance(meta, dict):
+def _load_project_names_by_id() -> dict[str, tuple[str, str]]:
+    """Map Antigravity project_id -> (display_name, norm_key) from ~/.gemini/config/projects/*.json."""
+    mapping: dict[str, tuple[str, str]] = {}
+    if not PROJECTS_DIR.is_dir():
+        return mapping
+    for fp in PROJECTS_DIR.glob("*.json"):
+        try:
+            data = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
             continue
-        proj_name, proj_key = _extract_project_name(meta.get("workspaces"))
-        out[cid] = {
-            "summary": str(meta.get("summary") or "").strip(),
-            "project": proj_name,
-            "projectKey": proj_key,
-            "status": str(meta.get("status") or ""),
-        }
+        if not isinstance(data, dict):
+            continue
+        pid = str(data.get("id") or fp.stem).strip()
+        name = str(data.get("name") or "").strip()
+        if pid and name:
+            mapping[pid] = (name, name.lower())
+    return mapping
+
+
+def _fetch_local_summaries_db(ttl: float = 5.0) -> dict[str, dict[str, Any]]:
+    """Read sidebar titles & project bindings from Antigravity's local conversation_summaries.db."""
+    now = time.time()
+    cached = _LS_CACHE.get("__local_summaries_db__")
+    if cached and (now - cached[0]) < ttl:
+        return cached[1]
+    out: dict[str, dict[str, Any]] = {}
+    if not CONVERSATION_DB.is_file():
+        return out
+    proj_by_id = _load_project_names_by_id()
+    con = None
+    try:
+        db_uri = f"file:{CONVERSATION_DB.as_posix()}?mode=ro"
+        con = sqlite3.connect(db_uri, uri=True, timeout=2.0)
+        cur = con.cursor()
+        rows = cur.execute(
+            "SELECT conversation_id, title, workspace_uris, project_id, status "
+            "FROM conversation_summaries"
+        ).fetchall()
+        for cid, title, ws_raw, proj_id, status in rows:
+            cid_s = str(cid or "").strip()
+            if not cid_s:
+                continue
+            title_s = str(title or "").strip()
+            proj_id_s = str(proj_id or "").strip()
+            proj_name, proj_key = ("未绑定项目", "__unbound__")
+            if proj_id_s and proj_id_s != "outside-of-project" and proj_id_s in proj_by_id:
+                proj_name, proj_key = proj_by_id[proj_id_s]
+            elif ws_raw:
+                try:
+                    ws_list = json.loads(ws_raw) if isinstance(ws_raw, str) else ws_raw
+                except Exception:
+                    ws_list = []
+                if isinstance(ws_list, list):
+                    ws_objs = [
+                        {"workspaceFolderAbsoluteUri": u}
+                        for u in ws_list
+                        if isinstance(u, str) and u.strip()
+                    ]
+                    proj_name, proj_key = _extract_project_name(ws_objs)
+            out[cid_s] = {
+                "summary": title_s,
+                "project": proj_name,
+                "projectKey": proj_key,
+                "status": str(status or ""),
+            }
+    except Exception:
+        return out
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    _LS_CACHE["__local_summaries_db__"] = (now, out)
+    return out
+
+
+def _fetch_ls_trajectories() -> dict[str, dict[str, Any]]:
+    # Primary source: Antigravity's local sidebar database (works reliably in MCP without LS env tokens)
+    out = dict(_fetch_local_summaries_db(ttl=5.0))
+
+    # Optional enrichment from live Language Server when available
+    data = _ls_post("GetAllCascadeTrajectories", {}, ttl=15.0)
+    if data and isinstance(data.get("trajectorySummaries"), dict):
+        for cid, meta in data["trajectorySummaries"].items():
+            if not isinstance(meta, dict):
+                continue
+            ls_summary = str(meta.get("summary") or "").strip()
+            ls_proj, ls_key = _extract_project_name(meta.get("workspaces"))
+            ls_status = str(meta.get("status") or "")
+            existing = out.get(cid)
+            if existing:
+                out[cid] = {
+                    "summary": existing.get("summary") or ls_summary,
+                    "project": existing["project"] if existing.get("projectKey") != "__unbound__" else ls_proj,
+                    "projectKey": existing["projectKey"] if existing.get("projectKey") != "__unbound__" else ls_key,
+                    "status": ls_status or existing.get("status") or "",
+                }
+            else:
+                out[cid] = {
+                    "summary": ls_summary,
+                    "project": ls_proj,
+                    "projectKey": ls_key,
+                    "status": ls_status,
+                }
     return out
 
 
