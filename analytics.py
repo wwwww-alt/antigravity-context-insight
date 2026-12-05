@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -15,6 +16,18 @@ from urllib.parse import quote, unquote
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CONVERSATION_DB = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
 PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
+CACHE_DIR = Path(__file__).resolve().parent / ".cache"
+SUMMARY_CACHE_FILE = CACHE_DIR / "insights_summary_v3.json"
+SUMMARY_CACHE_VERSION = 3
+DSH_PROJCACHE_DIR = Path.home() / ".dsh" / "storages" / "session_projcache" / "sessions"
+MONITOR_RESULT_FILE_RE = re.compile(r"(monitor-result-[0-9a-f]+)(?:\.json)?", re.IGNORECASE)
+MONITOR_EXEC_RE = re.compile(r"派单\s+([^\s：:]+)[：:]\s*([A-Za-z]+)")
+DSH_MODEL_DISPLAY = {
+    "deepseek-flash": "DeepSeek-V4.1-Flash",
+    "deepseek-v4-flash": "DeepSeek-V4.1-Flash",
+    "deepseek-v4.1-flash": "DeepSeek-V4.1-Flash",
+    "deepseek-v4-pro": "DeepSeek-V4-Pro",
+}
 
 SUBAGENT_CREATED_RE = re.compile(
     r"Created the following subagent:\s*(\{[\s\S]*?\})", re.MULTILINE
@@ -41,7 +54,169 @@ MODEL_WINDOWS: dict[str, int] = {
 
 # In-memory cache keyed by (path_str, mtime_ns, size)
 _DETAIL_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SUMMARY_DISK_CACHE: dict[str, dict[str, Any]] | None = None
 _LS_CACHE: dict[str, tuple[float, Any]] = {}
+
+
+def _load_summary_disk_cache() -> dict[str, dict[str, Any]]:
+    global _SUMMARY_DISK_CACHE
+    if _SUMMARY_DISK_CACHE is not None:
+        return _SUMMARY_DISK_CACHE
+    try:
+        if SUMMARY_CACHE_FILE.is_file():
+            raw = json.loads(SUMMARY_CACHE_FILE.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict) and raw.get("version") == SUMMARY_CACHE_VERSION and isinstance(raw.get("entries"), dict):
+                _SUMMARY_DISK_CACHE = raw["entries"]
+                return _SUMMARY_DISK_CACHE
+    except Exception:
+        pass
+    _SUMMARY_DISK_CACHE = {}
+    return _SUMMARY_DISK_CACHE
+
+
+def _save_summary_disk_cache(entries: dict[str, dict[str, Any]]) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        # Keep bounded to most recent 400 entries by mtime
+        if len(entries) > 400:
+            ranked = sorted(entries.items(), key=lambda kv: float(kv[1].get("mtime") or 0), reverse=True)[:400]
+            entries = dict(ranked)
+        tmp = SUMMARY_CACHE_FILE.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"version": SUMMARY_CACHE_VERSION, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, SUMMARY_CACHE_FILE)
+    except Exception:
+        pass
+
+
+def _read_dsh_projcache_stats(native_sid: str) -> dict[str, Any]:
+    """Read exact token & step summary for a DSH native session from local projcache JSON."""
+    if not native_sid or not re.fullmatch(r"session-[\w-]+", native_sid):
+        return {}
+    fp = DSH_PROJCACHE_DIR / f"{native_sid}.json"
+    if not fp.is_file():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+        rec = raw.get("record") if isinstance(raw, dict) else None
+        if not isinstance(rec, dict):
+            return {}
+        rows = rec.get("rows") if isinstance(rec.get("rows"), dict) else {}
+        ident = rec.get("identity") if isinstance(rec.get("identity"), dict) else {}
+        tu = (rows.get("tokenUsage") or {}).get("val") or {}
+        totals = tu.get("totals") or {}
+        last = tu.get("last") or {}
+        uncached = int(totals.get("uncachedInputTokens") or 0)
+        cached = int(totals.get("cacheReadTokens") or 0)
+        written = int(totals.get("cacheWriteTokens") or 0)
+        out_tok = int(totals.get("outputTokens") or 0)
+        inp_total = uncached + cached + written
+        total_tok = inp_total + out_tok
+        cache_rate = round((cached / inp_total) * 100.0, 1) if inp_total > 0 else 0.0
+        tm_usage = (((rows.get("tokenMeasurement") or {}).get("val") or {}).get("anchor") or {}).get("usage") or {}
+        cur_ctx = int(tm_usage.get("totalTokens") or 0) or (
+            int((last.get("buckets") or {}).get("uncachedInputTokens") or 0)
+            + int((last.get("buckets") or {}).get("cacheReadTokens") or 0)
+        )
+        turns_cnt = int(((rows.get("turnBoundary") or {}).get("val") or {}).get("lastTurn") or 0)
+        step_cnt = int(last.get("step") or turns_cnt or 0)
+        return {
+            "totalTokens": total_tok,
+            "currentContext": cur_ctx,
+            "cacheHitRate": cache_rate,
+            "modelSteps": step_cnt,
+            "turns": turns_cnt,
+            "createdAtMs": int(ident.get("createdAt") or 0),
+            "cwd": str(ident.get("cwd") or ""),
+        }
+    except Exception:
+        return {}
+
+
+def _parse_possibly_truncated_json_dict(raw: str) -> dict[str, Any]:
+    """Parse JSON object string, falling back to regex field extraction if compact transcript truncated it."""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    out: dict[str, Any] = {}
+    # Extract standard string fields: "key": "value" (handling escaped quotes)
+    for m in re.finditer(r'"([a-zA-Z0-9_]+)"\s*:\s*"((?:\\.|[^"\\])*)"', raw):
+        k, v = m.group(1), m.group(2)
+        try:
+            out[k] = json.loads(f'"{v}"')
+        except Exception:
+            out[k] = v
+    # Also capture a truncated trailing "prompt" or "reply" field that lost its closing quote
+    for key in ("prompt", "reply"):
+        if key not in out:
+            tm = re.search(rf'"{key}"\s*:\s*"([\s\S]+)$', raw)
+            if tm:
+                val = re.sub(r'\n?<truncated \d+ bytes>\s*$', '', tm.group(1))
+                val = val.replace('\\n', '\n').replace('\\t', '\t').replace('\\"', '"').replace('\\\\', '\\')
+                out[key] = val.rstrip('"')
+    return out
+
+
+def _extract_monitor_call(tname: str, targs: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Detect Monitor MCP calls (open_codex_monitor / continue_monitor_dispatch / reply_to_monitor_question)."""
+    target_tool = ""
+    raw_args: Any = None
+    if tname == "call_mcp_tool":
+        srv = _unquote_arg(targs.get("ServerName")).lower()
+        tool = _unquote_arg(targs.get("ToolName"))
+        if "codex-monitor" in srv.replace("_", "-") or tool in (
+            "open_codex_monitor",
+            "continue_monitor_dispatch",
+            "reply_to_monitor_question",
+        ):
+            target_tool = tool
+            raw_args = targs.get("Arguments")
+    elif tname in ("open_codex_monitor", "continue_monitor_dispatch", "reply_to_monitor_question"):
+        target_tool = tname
+        raw_args = targs
+    if target_tool not in ("open_codex_monitor", "continue_monitor_dispatch", "reply_to_monitor_question"):
+        return None
+    if isinstance(raw_args, str):
+        raw_args = _parse_possibly_truncated_json_dict(raw_args)
+    elif not isinstance(raw_args, dict):
+        raw_args = {}
+    return (target_tool, raw_args)
+
+
+def _format_external_model(model: str) -> str:
+    raw = (model or "").strip()
+    if not raw:
+        return "Unknown"
+    return DSH_MODEL_DISPLAY.get(raw.lower(), format_model_name(raw))
+
+
+def _calc_line_diff(old_text: str, new_text: str) -> tuple[int, int]:
+    """Return (added_lines, removed_lines) using SequenceMatcher on splitlines."""
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    if not old_lines and not new_lines:
+        return (0, 0)
+    if not old_lines:
+        return (len(new_lines), 0)
+    if not new_lines:
+        return (0, len(old_lines))
+    added = 0
+    removed = 0
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            added += j2 - j1
+        elif tag == "delete":
+            removed += i2 - i1
+        elif tag == "replace":
+            removed += i2 - i1
+            added += j2 - j1
+    return (added, removed)
 
 
 def _ls_post(method: str, body: dict[str, Any] | None = None, ttl: float = 15.0) -> dict[str, Any] | None:
@@ -485,12 +660,34 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
 
     spawned_children: list[dict[str, Any]] = []
     child_role_by_id: dict[str, dict[str, Any]] = {}
+    external_workers_map: dict[str, dict[str, Any]] = {}
     fleet_events: list[dict[str, Any]] = []
     gemini_step_records: list[tuple[str, int]] = []  # (ts, weighted_tokens)
+    conv_dir = path.parents[2] if len(path.parents) >= 3 else path.parent
+
+    # Pre-scan inline Monitor receipt JSONs that were read via read_file (survives receipt pruning)
+    inline_receipts: dict[str, dict[str, Any]] = {}
+    for _r in rows:
+        if _r.get("type") == "GENERIC":
+            _rc = str(_r.get("content") or "")
+            if '"dispatch_id"' in _rc and '"executor"' in _rc:
+                _jm = re.search(r'(\{"dispatch_id":[^\n]+\})', _rc)
+                if _jm:
+                    try:
+                        _obj = json.loads(_jm.group(1))
+                        if isinstance(_obj, dict) and _obj.get("dispatch_id"):
+                            inline_receipts[str(_obj["dispatch_id"])] = _obj
+                    except Exception:
+                        pass
 
     pending_tools: list[dict[str, Any]] = []
     last_user_preview = ""
+    last_user_id = ""
     new_in_this_step: list[str] = []
+    new_in_ids: list[str] = []
+    new_in_tokens = 0
+    pending_errors: list[dict[str, Any]] = []
+    prev_activity_dt: datetime | None = None
     prev_prompt = 0
     baseline_system: int | None = None
     turn_index = 0
@@ -501,6 +698,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         rtype = str(row.get("type") or "")
         status = str(row.get("status") or "")
         ts = str(row.get("created_at") or "")
+        row_dt = _parse_iso(ts)
         if ts:
             if not first_ts:
                 first_ts = ts
@@ -508,17 +706,17 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
 
         if status == "ERROR" or rtype == "ERROR_MESSAGE" or row.get("error"):
             error_count += 1
-            events.append(
-                {
-                    "step": idx,
-                    "turn": turn_index,
-                    "kind": "error",
-                    "label": "错误",
-                    "detail": str(row.get("error") or row.get("content") or "Step error")[:200],
-                    "delta": 0,
-                    "ts": ts,
-                }
-            )
+            err_ev = {
+                "step": idx,
+                "turn": turn_index,
+                "kind": "error",
+                "label": "错误",
+                "detail": str(row.get("error") or row.get("content") or "Step error")[:200],
+                "delta": 0,
+                "ts": ts,
+            }
+            events.append(err_ev)
+            pending_errors.append(err_ev)
 
         if source == "USER_EXPLICIT" and rtype == "USER_INPUT":
             user_turns += 1
@@ -528,14 +726,18 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             if not title and u_text:
                 title = u_text.splitlines()[0][:72]
             last_user_preview = u_text.replace("\n", " ")[:140]
+            last_user_id = f"s{idx}"
             media = row.get("media") or []
             tok = _est_tokens(raw_c) + len(media) * 320
             cum["user"] += tok
             new_in_this_step.append(f"用户消息 ({tok} tok)")
+            new_in_ids.append(f"s{idx}")
+            new_in_tokens += tok
             browser_items.append(
                 {
                     "id": f"s{idx}",
                     "step": idx,
+                    "modelStepSeq": model_steps + 1,
                     "turn": turn_index,
                     "category": "user",
                     "kind": "user",
@@ -547,31 +749,44 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "mediaCount": len(media),
                 }
             )
+            if row_dt:
+                prev_activity_dt = row_dt
             continue
 
-        if source == "SYSTEM" and rtype == "SYSTEM_MESSAGE":
+        if source in ("SYSTEM", "SYSTEM_SDK") and rtype == "SYSTEM_MESSAGE":
             raw_c = str(row.get("content") or "")
             tok = _est_tokens(raw_c)
             cum["events"] += tok
             m = SYS_MSG_HEADER_RE.search(raw_c)
-            sender = m.group(2) if m else "system"
+            sender = m.group(2) if m else ("sdk" if source == "SYSTEM_SDK" else "system")
             msg_body = m.group(4).strip() if m else raw_c.strip()
-            is_subagent_msg = sender not in ("system", "") and "/" not in sender and len(sender) >= 16
+            is_subagent_msg = sender not in ("system", "sdk", "") and "/" not in sender and len(sender) >= 16
             is_task_msg = "/" in sender and "task-" in sender
 
-            label = (
-                f"子 Agent 回报 ({sender[:8]})"
-                if is_subagent_msg
-                else ("后台任务完成" if is_task_msg else "系统消息")
-            )
+            if is_subagent_msg:
+                label = f"子 Agent 回报 ({sender[:8]})"
+            elif is_task_msg:
+                label = "后台任务完成"
+            elif source == "SYSTEM_SDK":
+                label = "SDK / Hook 注入"
+            else:
+                label = "系统消息"
+
             new_in_this_step.append(f"{label} ({tok} tok)")
+            new_in_ids.append(f"s{idx}")
+            new_in_tokens += tok
             browser_items.append(
                 {
                     "id": f"s{idx}",
                     "step": idx,
+                    "modelStepSeq": model_steps + 1,
                     "turn": turn_index,
                     "category": "events",
-                    "kind": "subagent_reply" if is_subagent_msg else "system",
+                    "kind": (
+                        "subagent_reply"
+                        if is_subagent_msg
+                        else ("sdk_inject" if source == "SYSTEM_SDK" else "system")
+                    ),
                     "title": label,
                     "sender": sender,
                     "tokens": tok,
@@ -613,6 +828,8 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                         "content": msg_body[:4000],
                     }
                 )
+            if row_dt:
+                prev_activity_dt = row_dt
             continue
 
         if source == "MODEL" and rtype == "PLANNER_RESPONSE":
@@ -690,6 +907,35 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 biggest = max(scaled, key=lambda k: scaled[k])
                 scaled[biggest] = max(0, scaled[biggest] + diff)
 
+            step_milestones: dict[str, dict[str, Any]] = {}
+
+            def add_milestone(kind: str, label: str, count: int = 1) -> None:
+                cur_m = step_milestones.get(kind)
+                if cur_m:
+                    cur_m["count"] += count
+                else:
+                    step_milestones[kind] = {"kind": kind, "label": label, "count": count}
+
+            if pending_errors:
+                add_milestone("error", "错误", len(pending_errors))
+                pending_errors = []
+
+            if is_model_switch:
+                add_milestone("switch", f"切模型 → {format_model_name(model)}", 1)
+            if is_compaction:
+                add_milestone("compact", f"压缩回收 {abs(delta):,} tok", 1)
+
+            step_dur_sec: float | None = None
+            if row_dt and prev_activity_dt:
+                raw_sec = (row_dt - prev_activity_dt).total_seconds()
+                if 0.05 <= raw_sec <= 600.0:
+                    step_dur_sec = round(raw_sec, 2)
+            throughput_tps: float | None = None
+            if step_dur_sec and step_dur_sec >= 0.3 and out_tok > 0:
+                tps = round(out_tok / step_dur_sec, 1)
+                if tps <= 1000.0:
+                    throughput_tps = tps
+
             thinking = str(row.get("thinking") or "")
             answer = str(row.get("content") or "")
             tcs = row.get("tool_calls") or []
@@ -706,12 +952,32 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 tool_counter[tname] += 1
                 tool_calls_total += 1
                 tool_names_this_step.append(tname)
-                pending_tools.append({"name": tname, "args": targs, "step": idx, "ts": ts})
+                op_ref: dict[str, Any] | None = None
 
                 if tname in ("read_file", "write_file", "edit_file"):
                     fpath = _unquote_arg(targs.get("Path") or targs.get("path"))
                     if fpath:
                         act = "read" if tname == "read_file" else "write"
+                        add_l, rem_l = (0, 0)
+                        if tname == "write_file":
+                            content_str = _unquote_arg(targs.get("Content"))
+                            add_l = len(content_str.splitlines()) if content_str else 0
+                        elif tname == "edit_file":
+                            edits_list = targs.get("Edits")
+                            if isinstance(edits_list, list):
+                                for ed in edits_list:
+                                    if isinstance(ed, dict):
+                                        a, r = _calc_line_diff(
+                                            _unquote_arg(ed.get("Target")),
+                                            _unquote_arg(ed.get("Replacement")),
+                                        )
+                                        add_l += a
+                                        rem_l += r
+                            else:
+                                add_l, rem_l = _calc_line_diff(
+                                    _unquote_arg(targs.get("Target")),
+                                    _unquote_arg(targs.get("Replacement")),
+                                )
                         fentry = files_map.setdefault(
                             fpath,
                             {
@@ -721,6 +987,8 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                                 "reads": 0,
                                 "writes": 0,
                                 "searches": 0,
+                                "addedLines": 0,
+                                "removedLines": 0,
                                 "ops": [],
                             },
                         )
@@ -728,12 +996,25 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                             fentry["reads"] += 1
                         else:
                             fentry["writes"] += 1
-                        fentry["ops"].append({"step": idx, "tool": tname, "action": act, "ts": ts})
+                            fentry["addedLines"] += add_l
+                            fentry["removedLines"] += rem_l
+                        op_ref = {
+                            "step": idx,
+                            "modelStepSeq": model_steps,
+                            "tool": tname,
+                            "action": act,
+                            "added": add_l,
+                            "removed": rem_l,
+                            "browserId": f"s{idx}",
+                            "ts": ts,
+                        }
+                        fentry["ops"].append(op_ref)
 
                         sm = SKILL_PATH_RE.search(fpath)
                         if tname == "read_file" and sm:
                             sname = sm.group(1)
                             skill_counter[sname] += 1
+                            add_milestone("skill", f"Skill: {sname}", 1)
                             events.append(
                                 {
                                     "step": idx,
@@ -759,11 +1040,114 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                                 "reads": 0,
                                 "writes": 0,
                                 "searches": 0,
+                                "addedLines": 0,
+                                "removedLines": 0,
                                 "ops": [],
                             },
                         )
                         fentry["searches"] += 1
-                        fentry["ops"].append({"step": idx, "tool": tname, "action": "search", "ts": ts})
+                        op_ref = {
+                            "step": idx,
+                            "modelStepSeq": model_steps,
+                            "tool": tname,
+                            "action": "search",
+                            "added": 0,
+                            "removed": 0,
+                            "browserId": f"s{idx}",
+                            "ts": ts,
+                        }
+                        fentry["ops"].append(op_ref)
+                elif tname == "update_steps":
+                    st_list = targs.get("steps")
+                    st_cnt = len(st_list) if isinstance(st_list, list) and st_list else 1
+                    done_cnt = (
+                        sum(1 for x in st_list if isinstance(x, dict) and x.get("status") == "done")
+                        if isinstance(st_list, list)
+                        else 0
+                    )
+                    add_milestone("todo", f"任务清单 ({done_cnt}/{st_cnt})", st_cnt)
+                    events.append(
+                        {
+                            "step": idx,
+                            "turn": turn_index,
+                            "kind": "todo",
+                            "label": "更新任务清单",
+                            "detail": f"共 {st_cnt} 项（已完成 {done_cnt} 项）",
+                            "delta": 0,
+                            "ts": ts,
+                        }
+                    )
+                elif tname == "ask_question":
+                    q_list = targs.get("questions")
+                    q_cnt = len(q_list) if isinstance(q_list, list) and q_list else 1
+                    add_milestone("question", "向用户提问", q_cnt)
+                    events.append(
+                        {
+                            "step": idx,
+                            "turn": turn_index,
+                            "kind": "question",
+                            "label": "向用户提问",
+                            "detail": f"发起 {q_cnt} 个确认问题",
+                            "delta": 0,
+                            "ts": ts,
+                        }
+                    )
+                elif tname == "invoke_subagent":
+                    role_name = _unquote_arg(targs.get("Role")) or _unquote_arg(targs.get("TypeName")) or "Subagent"
+                    add_milestone("subagent", f"派生 {role_name}", 1)
+                elif tname == "swarm" and _unquote_arg(targs.get("action")).lower() == "add":
+                    w_name = _unquote_arg(targs.get("name")) or "worker"
+                    w_brief = _unquote_arg(targs.get("brief"))
+                    w_model = _unquote_arg(targs.get("model")) or "inherit"
+                    w_key = f"ext:swarm:{w_name}"
+                    add_milestone("subagent", f"Swarm: {w_name}", 1)
+                    external_workers_map[w_key] = {
+                        "conversationId": w_key,
+                        "isExternal": True,
+                        "executor": "swarm",
+                        "subagentType": "Swarm",
+                        "role": f"Swarm · {w_name}",
+                        "title": f"Swarm Worker: {w_name}",
+                        "model": format_model_name(w_model) if w_model != "inherit" else format_model_name(model),
+                        "status": "active",
+                        "totalTokens": 0,
+                        "currentContext": 0,
+                        "peakContext": 0,
+                        "cacheHitRate": 0.0,
+                        "modelSteps": 0,
+                        "toolCalls": 0,
+                        "durationSeconds": 0,
+                        "spawnStep": idx,
+                        "lastTs": ts,
+                        "promptPreview": w_brief[:360],
+                        "dispatchIds": [w_name],
+                        "reportUri": "",
+                    }
+                    events.append(
+                        {
+                            "step": idx,
+                            "turn": turn_index,
+                            "kind": "subagent",
+                            "label": f"派生 Swarm: {w_name}",
+                            "detail": w_brief.replace("\n", " ")[:180],
+                            "delta": 0,
+                            "ts": ts,
+                        }
+                    )
+                    fleet_events.append(
+                        {
+                            "id": f"fe-{idx}-swarm-{w_name}",
+                            "step": idx,
+                            "kind": "spawn",
+                            "from": conv_id,
+                            "fromLabel": "主 Agent",
+                            "to": w_key,
+                            "toLabel": f"Swarm · {w_name}",
+                            "ts": ts,
+                            "summary": f"Swarm 派生 {w_name}: {w_brief.replace(chr(10), ' ')[:160]}",
+                            "content": w_brief[:8000],
+                        }
+                    )
                 elif tname == "send_message":
                     rec = _unquote_arg(targs.get("Recipient"))
                     msg = _unquote_arg(targs.get("Message"))
@@ -782,6 +1166,29 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                         }
                     )
 
+                monitor_ref: dict[str, Any] | None = None
+                mon_call = _extract_monitor_call(tname, targs)
+                if mon_call is not None:
+                    mon_tool, mon_args = mon_call
+                    mon_prompt = str(mon_args.get("prompt") or mon_args.get("reply") or "").strip()
+                    mon_did = str(mon_args.get("dispatch_id") or mon_args.get("parent_dispatch_id") or "").strip()
+                    if mon_prompt or mon_did:
+                        add_milestone("subagent", f"派单 {mon_did or mon_tool}", 1)
+                        monitor_ref = {
+                            "tool": mon_tool,
+                            "dispatchId": mon_did,
+                            "prompt": mon_prompt,
+                            "mode": str(mon_args.get("mode") or ""),
+                            "effort": str(mon_args.get("effort") or ""),
+                            "cwd": str(mon_args.get("cwd") or ""),
+                            "resumeSid": str(mon_args.get("resume_session_id") or ""),
+                            "callStep": idx,
+                            "callTs": ts,
+                        }
+                pending_tools.append(
+                    {"name": tname, "args": targs, "step": idx, "ts": ts, "opRef": op_ref, "monitorRef": monitor_ref}
+                )
+
             resp_parts = []
             if answer.strip():
                 resp_parts.append(answer.strip().replace("\n", " ")[:120])
@@ -789,6 +1196,10 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 resp_parts.append("调用工具: " + ", ".join(tool_names_this_step[:6]))
             if not resp_parts and thinking:
                 resp_parts.append("思考: " + thinking.replace("\n", " ")[:100])
+
+            added_items_cnt = len(new_in_ids)
+            added_tok_val = delta if delta > 0 else new_in_tokens
+            removed_tok_val = abs(delta) if delta < 0 else 0
 
             step_series.append(
                 {
@@ -804,19 +1215,34 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "outputTokens": out_tok,
                     "cacheRate": round((cache_tok / prompt_tok) * 100, 1) if prompt_tok > 0 else 0.0,
                     "deltaTokens": delta,
+                    "durationSec": step_dur_sec,
+                    "throughputTps": throughput_tps,
                     "isModelSwitch": is_model_switch,
                     "isCompaction": is_compaction,
+                    "isLongestStep": False,
+                    "isBiggestJump": False,
+                    "milestones": list(step_milestones.values()),
+                    "addedItems": added_items_cnt,
+                    "addedTokens": added_tok_val,
+                    "removedTokens": removed_tok_val,
                     "composition": scaled,
                     "brief": {
                         "user": last_user_preview,
+                        "userId": last_user_id,
                         "inSummary": " · ".join(new_in_this_step[:4]) if new_in_this_step else "延续上一步上下文",
+                        "inId": new_in_ids[-1] if new_in_ids else "",
                         "response": " | ".join(resp_parts) if resp_parts else "(空回复)",
+                        "responseId": f"s{idx}",
                     },
                 }
             )
             new_in_this_step = []
+            new_in_ids = []
+            new_in_tokens = 0
             if prompt_tok > 0:
                 prev_prompt = prompt_tok
+            if row_dt:
+                prev_activity_dt = row_dt
 
             think_tok = _est_tokens(thinking)
             ans_tok = _est_tokens(answer)
@@ -836,6 +1262,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 {
                     "id": f"s{idx}",
                     "step": idx,
+                    "modelStepSeq": model_steps,
                     "turn": turn_index,
                     "category": "assistant",
                     "kind": kinds[0] if kinds else "answer",
@@ -872,6 +1299,8 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             matched_tc = pending_tools.pop(0) if pending_tools else None
             tname = matched_tc["name"] if matched_tc else "tool_result"
             targs = matched_tc["args"] if matched_tc else {}
+            if matched_tc and isinstance(matched_tc.get("opRef"), dict):
+                matched_tc["opRef"]["browserId"] = f"s{idx}"
 
             is_skill_read = False
             if tname == "read_file":
@@ -883,6 +1312,166 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     cum["tools"] += tok
             else:
                 cum["tools"] += tok
+
+            if matched_tc and isinstance(matched_tc.get("monitorRef"), dict):
+                mref = matched_tc["monitorRef"]
+                m_file = MONITOR_RESULT_FILE_RE.search(raw_c)
+                m_exec = MONITOR_EXEC_RE.search(raw_c)
+                did = mref.get("dispatchId") or (m_exec.group(1) if m_exec else f"dispatch-{idx}")
+                exec_name = (m_exec.group(2) if m_exec else "DSH").upper()
+                receipt_data: dict[str, Any] = {}
+                receipt_path: Path | None = None
+                report_uri = ""
+                if m_file:
+                    cand_rcpt = conv_dir / f"{m_file.group(1)}.json"
+                    if cand_rcpt.is_file():
+                        receipt_path = cand_rcpt
+                        report_uri = _path_to_file_uri(str(cand_rcpt))
+                        try:
+                            parsed_rcpt = json.loads(cand_rcpt.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(parsed_rcpt, dict):
+                                receipt_data = parsed_rcpt
+                        except Exception:
+                            receipt_data = {}
+                if not receipt_data and did in inline_receipts:
+                    receipt_data = inline_receipts[did]
+
+                executor_raw = str(receipt_data.get("executor") or exec_name).strip().lower()
+                exec_badge = "DSH" if executor_raw == "dsh" else ("Codex" if executor_raw == "codex" else exec_name)
+                native_sid = str(receipt_data.get("native_session_id") or mref.get("resumeSid") or "").strip()
+                rcpt_status = str(receipt_data.get("status") or ("running" if receipt_path else "ended")).strip().lower()
+                rcpt_model = _format_external_model(str(receipt_data.get("model") or ""))
+                rcpt_cwd = str(receipt_data.get("workdir") or mref.get("cwd") or "")
+                rcpt_updated_ms = int(receipt_data.get("updated_ms") or 0)
+                rcpt_updated_iso = (
+                    datetime.fromtimestamp(rcpt_updated_ms / 1000.0).astimezone().isoformat()
+                    if rcpt_updated_ms > 0
+                    else ts
+                )
+
+                reply_text = str(receipt_data.get("final_message") or "")
+                full_file = str(receipt_data.get("final_message_file") or "").strip()
+                if full_file:
+                    full_path = conv_dir / full_file
+                    if full_path.is_file():
+                        report_uri = _path_to_file_uri(str(full_path))
+                        try:
+                            reply_text = full_path.read_text(encoding="utf-8", errors="replace")
+                        except Exception:
+                            pass
+                err_detail = str(receipt_data.get("error_detail") or "").strip()
+                if not reply_text and err_detail:
+                    reply_text = f"[执行失败] {err_detail}"
+
+                worker_key = f"ext:{executor_raw}:{native_sid}" if native_sid else f"ext:{executor_raw}:{did}"
+                is_followup = worker_key in external_workers_map or mref.get("tool") in (
+                    "continue_monitor_dispatch",
+                    "reply_to_monitor_question",
+                )
+                dsh_stats = _read_dsh_projcache_stats(native_sid) if executor_raw == "dsh" and native_sid else {}
+                cwd_label = Path(rcpt_cwd.replace("\\", "/")).name if rcpt_cwd else did
+                worker_label = f"{exec_badge} · {did}"
+
+                dur_sec = 0
+                if dsh_stats.get("createdAtMs") and rcpt_updated_ms > dsh_stats["createdAtMs"]:
+                    dur_sec = max(0, int((rcpt_updated_ms - dsh_stats["createdAtMs"]) / 1000))
+                else:
+                    d_call = _parse_iso(mref.get("callTs") or ts)
+                    d_upd = _parse_iso(rcpt_updated_iso)
+                    if d_call and d_upd:
+                        dur_sec = max(0, int((d_upd - d_call).total_seconds()))
+
+                existing_w = external_workers_map.get(worker_key)
+                if existing_w:
+                    if did not in existing_w["dispatchIds"]:
+                        existing_w["dispatchIds"].append(did)
+                    existing_w["status"] = rcpt_status
+                    existing_w["lastTs"] = rcpt_updated_iso
+                    if rcpt_model and rcpt_model != "Unknown":
+                        existing_w["model"] = rcpt_model
+                    if report_uri:
+                        existing_w["reportUri"] = report_uri
+                    if dsh_stats:
+                        existing_w["totalTokens"] = dsh_stats.get("totalTokens", existing_w["totalTokens"])
+                        existing_w["currentContext"] = dsh_stats.get("currentContext", existing_w["currentContext"])
+                        existing_w["peakContext"] = max(existing_w["peakContext"], dsh_stats.get("currentContext", 0))
+                        existing_w["cacheHitRate"] = dsh_stats.get("cacheHitRate", existing_w["cacheHitRate"])
+                        existing_w["modelSteps"] = dsh_stats.get("modelSteps", existing_w["modelSteps"])
+                    if dur_sec > existing_w["durationSeconds"]:
+                        existing_w["durationSeconds"] = dur_sec
+                    existing_w["role"] = f"{exec_badge} · {cwd_label} ({len(existing_w['dispatchIds'])} 轮)"
+                else:
+                    cur_c = int(dsh_stats.get("currentContext") or 0)
+                    external_workers_map[worker_key] = {
+                        "conversationId": worker_key,
+                        "isExternal": True,
+                        "executor": executor_raw,
+                        "subagentType": exec_badge,
+                        "role": worker_label,
+                        "title": f"{exec_badge} 派单: {did}",
+                        "model": rcpt_model,
+                        "status": rcpt_status,
+                        "totalTokens": int(dsh_stats.get("totalTokens") or 0),
+                        "currentContext": cur_c,
+                        "peakContext": cur_c,
+                        "cacheHitRate": float(dsh_stats.get("cacheHitRate") or 0.0),
+                        "modelSteps": int(dsh_stats.get("modelSteps") or 0),
+                        "toolCalls": 0,
+                        "durationSeconds": dur_sec,
+                        "spawnStep": mref.get("callStep") or idx,
+                        "lastTs": rcpt_updated_iso,
+                        "promptPreview": (mref.get("prompt") or "")[:360],
+                        "dispatchIds": [did],
+                        "reportUri": report_uri,
+                        "workdir": rcpt_cwd,
+                        "mode": mref.get("mode") or "",
+                    }
+
+                mode_tag = f" [{mref['mode']}]" if mref.get("mode") else ""
+                prompt_full = mref.get("prompt") or ""
+                ev_kind = "send_message" if is_followup else "spawn"
+                events.append(
+                    {
+                        "step": idx,
+                        "turn": turn_index,
+                        "kind": "subagent",
+                        "label": f"{'续派' if is_followup else '派发'} {exec_badge}: {did}",
+                        "detail": f"{rcpt_status}{mode_tag} · {rcpt_cwd or did}",
+                        "delta": 0,
+                        "ts": ts,
+                    }
+                )
+                fleet_events.append(
+                    {
+                        "id": f"fe-{idx}-mon-{did}",
+                        "step": mref.get("callStep") or idx,
+                        "kind": ev_kind,
+                        "from": conv_id,
+                        "fromLabel": "主 Agent",
+                        "to": worker_key,
+                        "toLabel": f"{exec_badge} ({did})",
+                        "ts": mref.get("callTs") or ts,
+                        "summary": f"{'续派' if is_followup else '派单'} {did}{mode_tag}: {prompt_full.replace(chr(10), ' ')[:160]}",
+                        "content": prompt_full[:10000],
+                    }
+                )
+                if rcpt_status in ("completed", "failed", "aborted", "cancelled") or reply_text:
+                    status_zh = {"completed": "完成", "failed": "失败", "aborted": "中止"}.get(rcpt_status, rcpt_status)
+                    sum_line = (reply_text or f"状态：{status_zh}").replace("\n", " ").strip()[:180]
+                    fleet_events.append(
+                        {
+                            "id": f"fe-{idx}-mon-reply-{did}",
+                            "step": idx,
+                            "kind": "reply",
+                            "from": worker_key,
+                            "fromLabel": f"{exec_badge} ({did})",
+                            "to": conv_id,
+                            "toLabel": "主 Agent",
+                            "ts": rcpt_updated_iso,
+                            "summary": f"[{status_zh}] {sum_line}",
+                            "content": (reply_text or f"派单 {did} 状态：{rcpt_status}")[:12000],
+                        }
+                    )
 
             sm = SUBAGENT_CREATED_RE.search(raw_c)
             if sm:
@@ -960,22 +1549,27 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 commands.append(
                     {
                         "step": idx,
+                        "browserId": f"s{idx}",
                         "program": prog,
                         "summary": summary or prog,
-                        "command": cmdline[:600],
+                        "hasIntent": bool(summary),
+                        "command": cmdline[:800],
                         "status": cmd_status,
                         "exitCode": exit_code,
                         "durationMs": dur_ms,
                         "ts": ts,
-                        "outputPreview": raw_c[:1600],
+                        "outputPreview": raw_c[:2000],
                     }
                 )
 
             new_in_this_step.append(f"{tname} 结果 ({tok} tok)")
+            new_in_ids.append(f"s{idx}")
+            new_in_tokens += tok
             browser_items.append(
                 {
                     "id": f"s{idx}",
                     "step": idx,
+                    "modelStepSeq": model_steps + 1,
                     "turn": turn_index,
                     "category": "skills" if is_skill_read else "tools",
                     "kind": "skill" if is_skill_read else "tool_result",
@@ -993,13 +1587,59 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "argsPreview": json.dumps(targs, ensure_ascii=False)[:600] if targs else "",
                 }
             )
+            if row_dt:
+                prev_activity_dt = row_dt
+
+    # Post-pass: mark longest step & biggest context jump on step_series
+    if step_series:
+        longest_idx = -1
+        longest_val = 2.99
+        jump_idx = -1
+        jump_val = 1999
+        for i_s, sp in enumerate(step_series):
+            d_s = sp.get("durationSec")
+            if isinstance(d_s, (int, float)) and d_s > longest_val:
+                longest_val = d_s
+                longest_idx = i_s
+            dl = sp.get("deltaTokens") or 0
+            if dl > jump_val:
+                jump_val = dl
+                jump_idx = i_s
+        if longest_idx >= 0:
+            step_series[longest_idx]["isLongestStep"] = True
+        if jump_idx >= 0:
+            step_series[jump_idx]["isBiggestJump"] = True
 
     turns_map: dict[int, dict[str, Any]] = {}
+    turn_milestones: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
+    turn_dur_sum: defaultdict[int, float] = defaultdict(float)
+    turn_added_items: defaultdict[int, int] = defaultdict(int)
+    turn_added_toks: defaultdict[int, int] = defaultdict(int)
+    turn_removed_toks: defaultdict[int, int] = defaultdict(int)
+    turn_has_compact: defaultdict[int, bool] = defaultdict(bool)
+    turn_has_switch: defaultdict[int, bool] = defaultdict(bool)
+
     for s in step_series:
         tnum = s["turn"] or 1
+        if isinstance(s.get("durationSec"), (int, float)):
+            turn_dur_sum[tnum] += float(s["durationSec"])
+        turn_added_items[tnum] += int(s.get("addedItems") or 0)
+        turn_added_toks[tnum] += int(s.get("addedTokens") or 0)
+        turn_removed_toks[tnum] += int(s.get("removedTokens") or 0)
+        if s.get("isCompaction"):
+            turn_has_compact[tnum] = True
+        if s.get("isModelSwitch"):
+            turn_has_switch[tnum] = True
+        for ms in s.get("milestones") or ():
+            mk = ms["kind"]
+            if mk in turn_milestones[tnum]:
+                turn_milestones[tnum][mk]["count"] += ms["count"]
+            else:
+                turn_milestones[tnum][mk] = dict(ms)
         turns_map[tnum] = {
             "turn": tnum,
             "step": s["step"],
+            "seq": s["seq"],
             "ts": s["ts"],
             "model": s["model"],
             "promptTokens": s["promptTokens"],
@@ -1007,10 +1647,18 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             "cacheReadTokens": s["cacheReadTokens"],
             "outputTokens": s["outputTokens"],
             "cacheRate": s["cacheRate"],
+            "durationSec": round(turn_dur_sum[tnum], 2) if turn_dur_sum[tnum] > 0 else None,
+            "throughputTps": s.get("throughputTps"),
             "composition": s["composition"],
             "brief": s["brief"],
-            "isCompaction": s["isCompaction"],
-            "isModelSwitch": s["isModelSwitch"],
+            "isCompaction": turn_has_compact[tnum],
+            "isModelSwitch": turn_has_switch[tnum],
+            "isLongestStep": False,
+            "isBiggestJump": False,
+            "milestones": list(turn_milestones[tnum].values()),
+            "addedItems": turn_added_items[tnum],
+            "addedTokens": turn_added_toks[tnum],
+            "removedTokens": turn_removed_toks[tnum],
         }
     turn_series = []
     prev_t_tok = 0
@@ -1019,6 +1667,23 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         item["deltaTokens"] = (item["promptTokens"] - prev_t_tok) if prev_t_tok > 0 else 0
         prev_t_tok = item["promptTokens"]
         turn_series.append(item)
+
+    if turn_series:
+        lt_idx, lt_val = -1, 2.99
+        jt_idx, jt_val = -1, 1999
+        for i_t, tp in enumerate(turn_series):
+            d_t = tp.get("durationSec")
+            if isinstance(d_t, (int, float)) and d_t > lt_val:
+                lt_val = d_t
+                lt_idx = i_t
+            dl_t = tp.get("deltaTokens") or 0
+            if dl_t > jt_val:
+                jt_val = dl_t
+                jt_idx = i_t
+        if lt_idx >= 0:
+            turn_series[lt_idx]["isLongestStep"] = True
+        if jt_idx >= 0:
+            turn_series[jt_idx]["isBiggestJump"] = True
 
     dur_s = 0
     d_start, d_end = _parse_iso(first_ts), _parse_iso(last_ts)
@@ -1037,10 +1702,20 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         reverse=True,
     )
     files_written = sum(1 for f in files_list if f["writes"] > 0)
+    total_added_lines = sum(f["addedLines"] for f in files_list)
+    total_removed_lines = sum(f["removedLines"] for f in files_list)
+    cmd_summary = {
+        "total": len(commands),
+        "ok": sum(1 for c in commands if c["status"] == "ok"),
+        "error": sum(1 for c in commands if c["status"] == "error"),
+        "bg": sum(1 for c in commands if c["status"] == "bg"),
+        "totalDurationMs": sum(int(c.get("durationMs") or 0) for c in commands),
+    }
+    external_workers = list(external_workers_map.values())
     scene = _classify_scene(
         model_steps=model_steps,
         tool_calls=tool_calls_total,
-        subagent_count=len(spawned_children),
+        subagent_count=len(spawned_children) + len(external_workers),
         files_written=files_written,
         commands_run=len(commands),
         peak_context=peak_context,
@@ -1079,24 +1754,28 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             "weightedTokens": weighted_tok,
             "geminiWeightedTokens": gemini_weighted_tok,
             "cacheHitRate": cache_hit_rate,
-            "subagentCount": len(spawned_children),
+            "subagentCount": len(spawned_children) + len(external_workers),
             "filesTouched": len(files_list),
+            "filesAddedLines": total_added_lines,
+            "filesRemovedLines": total_removed_lines,
             "commandsRun": len(commands),
         },
+        "commandSummary": cmd_summary,
         "currentComposition": current_comp,
-        "stepSeries": step_series[-300:],
-        "turnSeries": turn_series[-120:],
-        "events": events[-200:],
-        "browserItems": browser_items[-400:],
-        "files": files_list[:200],
-        "commands": commands[-200:],
+        "stepSeries": step_series[-1500:],
+        "turnSeries": turn_series[-500:],
+        "events": events[-800:],
+        "browserItems": browser_items[-1500:],
+        "files": files_list[:500],
+        "commands": commands[-600:],
         "topTools": [{"name": k, "count": v} for k, v in tool_counter.most_common(25)],
         "topSkills": [{"name": k, "count": v} for k, v in skill_counter.most_common(25)],
         "topPrograms": [{"name": k, "count": v} for k, v in program_counter.most_common(20)],
         "dailyTokens": dict(daily_tokens),
         "dailyCalls": dict(daily_calls),
         "spawnedChildren": spawned_children,
-        "fleetEvents": fleet_events[-200:],
+        "externalWorkers": external_workers,
+        "fleetEvents": fleet_events[-300:],
         "_geminiStepRecords": gemini_step_records,
     }
 
@@ -1114,9 +1793,74 @@ def _build_parent_index(details: list[dict[str, Any]]) -> dict[str, tuple[str, d
     return parent_of
 
 
+def _extract_summary_from_detail(d: dict[str, Any], mtime_ns: int, size: int) -> dict[str, Any]:
+    return {
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "conversationId": d["conversationId"],
+        "title": d["title"],
+        "firstTs": d["firstTs"],
+        "lastTs": d["lastTs"],
+        "mtime": d["mtime"],
+        "durationSeconds": d["durationSeconds"],
+        "model": d["model"],
+        "rawModel": d["rawModel"],
+        "models": d["models"],
+        "scene": d["scene"],
+        "modelWindow": d["modelWindow"],
+        "occupancyPct": d["occupancyPct"],
+        "stats": d["stats"],
+        "currentComposition": d["currentComposition"],
+        "topTools": d["topTools"],
+        "topSkills": d["topSkills"],
+        "topPrograms": d["topPrograms"],
+        "dailyTokens": d["dailyTokens"],
+        "dailyCalls": d["dailyCalls"],
+        "spawnedChildren": d["spawnedChildren"],
+        "_geminiStepRecords": d.get("_geminiStepRecords", []),
+    }
+
+
+def _load_recent_summaries(limit: int = 160) -> list[dict[str, Any]]:
+    files = _discover_transcript_files()[:limit]
+    disk = _load_summary_disk_cache()
+    dirty = False
+    out: list[dict[str, Any]] = []
+    for cid, p in files:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        rec = disk.get(cid)
+        if rec and rec.get("mtime_ns") == st.st_mtime_ns and rec.get("size") == st.st_size:
+            out.append(rec)
+            continue
+        detail = _parse_session_full(cid, p)
+        summary = _extract_summary_from_detail(detail, st.st_mtime_ns, st.st_size)
+        disk[cid] = summary
+        dirty = True
+        out.append(summary)
+    if dirty:
+        _save_summary_disk_cache(disk)
+    return out
+
+
 def _load_recent_details(limit: int = 60) -> list[dict[str, Any]]:
     files = _discover_transcript_files()[:limit]
     return [_parse_session_full(cid, p) for cid, p in files]
+
+
+def get_browser_item_detail(conversation_id: str, item_id: str) -> dict[str, Any]:
+    if not conversation_id or not item_id:
+        return {"ok": False, "error": "Missing conversation_id or item_id"}
+    cand = BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not cand.is_file():
+        return {"ok": False, "error": "Session transcript not found"}
+    detail = _parse_session_full(conversation_id, cand)
+    for it in detail.get("browserItems", []):
+        if it.get("id") == item_id:
+            return {"ok": True, "item": it}
+    return {"ok": False, "error": f"Item {item_id} not found"}
 
 
 def _public_detail(d: dict[str, Any], ls_meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -1176,29 +1920,28 @@ def get_session_payload(conversation_id: str = "") -> dict[str, Any]:
     if not files:
         return {"ok": False, "error": "未找到任何 Antigravity 会话日志", "sessions": []}
 
-    details = [_parse_session_full(cid, p) for cid, p in files[:50]]
+    summaries = _load_recent_summaries(limit=80)
     ls_meta = _fetch_ls_trajectories()
-    parent_of = _build_parent_index(details)
-    by_id = {d["conversationId"]: d for d in details}
+    parent_of = _build_parent_index(summaries)
+    by_id_sum = {d["conversationId"]: d for d in summaries}
 
-    target: dict[str, Any] | None = None
-    if conversation_id:
-        if conversation_id in by_id:
-            target = by_id[conversation_id]
-        else:
-            cand = BRAIN_DIR / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
-            if cand.is_file():
-                target = _parse_session_full(conversation_id, cand)
-    if target is None:
-        for d in details:
+    target_cid = conversation_id
+    if not target_cid:
+        for d in summaries:
             if d["conversationId"] not in parent_of:
-                target = d
+                target_cid = d["conversationId"]
                 break
-        if target is None:
-            target = details[0]
+        if not target_cid:
+            target_cid = summaries[0]["conversationId"]
 
-    sessions = list_sessions_compact(limit=50, details=details, ls_meta=ls_meta)
-    fleet = build_fleet_payload(target["conversationId"], preloaded=by_id, parent_of=parent_of, ls_meta=ls_meta)
+    cand = BRAIN_DIR / target_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    if not cand.is_file():
+        target_cid = summaries[0]["conversationId"]
+        cand = BRAIN_DIR / target_cid / ".system_generated" / "logs" / "transcript.jsonl"
+    target = _parse_session_full(target_cid, cand)
+
+    sessions = list_sessions_compact(limit=80, details=summaries, ls_meta=ls_meta)
+    fleet = build_fleet_payload(target["conversationId"], preloaded={target["conversationId"]: target}, parent_of=parent_of, ls_meta=ls_meta)
     return {
         "ok": True,
         "session": _public_detail(target, ls_meta),
@@ -1289,6 +2032,57 @@ def build_fleet_payload(
                         }
                     )
                     walk(child_cid, depth + 1, spawn_info=ch, parent_id=cid)
+            for ew in d.get("externalWorkers", []):
+                ew_id = ew.get("conversationId")
+                if not ew_id or ew_id in seen:
+                    continue
+                seen.add(ew_id)
+                edges.append(
+                    {
+                        "from": cid,
+                        "to": ew_id,
+                        "role": ew.get("role") or ew_id,
+                        "type": ew.get("subagentType") or "external",
+                        "step": ew.get("spawnStep", 0),
+                    }
+                )
+                ew_win = 128_000 if ew.get("executor") == "dsh" else 200_000
+                ew_ctx = int(ew.get("currentContext") or 0)
+                members.append(
+                    {
+                        "conversationId": ew_id,
+                        "parentId": cid,
+                        "depth": depth + 1,
+                        "isRoot": False,
+                        "isCurrent": False,
+                        "isExternal": True,
+                        "status": ew.get("status") or "",
+                        "reportUri": ew.get("reportUri") or "",
+                        "dispatchIds": ew.get("dispatchIds") or [],
+                        "role": ew.get("role") or ew_id,
+                        "subagentType": ew.get("subagentType") or "DSH",
+                        "title": ew.get("title") or ew.get("role") or ew_id,
+                        "model": ew.get("model") or "Unknown",
+                        "occupancyPct": round((ew_ctx / ew_win) * 100.0, 1) if ew_ctx > 0 else 0.0,
+                        "currentContext": ew_ctx,
+                        "peakContext": int(ew.get("peakContext") or ew_ctx),
+                        "totalTokens": int(ew.get("totalTokens") or 0),
+                        "cacheHitRate": float(ew.get("cacheHitRate") or 0.0),
+                        "modelSteps": int(ew.get("modelSteps") or 0),
+                        "toolCalls": int(ew.get("toolCalls") or 0),
+                        "durationSeconds": int(ew.get("durationSeconds") or 0),
+                        "currentComposition": {
+                            "system": 0,
+                            "user": 0,
+                            "skills": 0,
+                            "assistant": 0,
+                            "tools": 0,
+                            "events": 0,
+                        },
+                        "lastTs": ew.get("lastTs") or "",
+                        "promptPreview": ew.get("promptPreview") or "",
+                    }
+                )
         else:
             members.append(
                 {
@@ -1337,7 +2131,7 @@ def build_fleet_payload(
 
 
 def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[str, Any]:
-    details = _load_recent_details(limit=80)
+    details = _load_recent_summaries(limit=160)
     ls_meta = _fetch_ls_trajectories()
     live_quota = _fetch_live_gemini_quota()
     parent_of = _build_parent_index(details)
@@ -1602,6 +2396,7 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
         "ok": True,
         "range": range_key,
         "dayFilter": day_filter,
+        "hostToday": today_str,
         "quota": {
             **live_quota,
             "calibrated": calibrated,
