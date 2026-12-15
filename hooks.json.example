@@ -1,0 +1,18 @@
+{
+  "agy-context-quota-ledger": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "<PATH_TO_VENV_PYTHON> <PATH_TO_PLUGIN>/quota_hook.py",
+        "timeout": 4
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "<PATH_TO_VENV_PYTHON> <PATH_TO_PLUGIN>/quota_hook.py",
+        "timeout": 4
+      }
+    ]
+  }
+}

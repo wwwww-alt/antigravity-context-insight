@@ -9,6 +9,8 @@ echo "Installing Antigravity Context Insight to ${TARGET_DIR} ..."
 mkdir -p "${TARGET_DIR}/assets" "${TARGET_DIR}/skills/context" "${TARGET_DIR}/ui/src"
 cp "${REPO_DIR}/plugin.json" "${TARGET_DIR}/plugin.json"
 cp "${REPO_DIR}/analytics.py" "${TARGET_DIR}/analytics.py"
+cp "${REPO_DIR}/quota_ledger.py" "${TARGET_DIR}/quota_ledger.py"
+cp "${REPO_DIR}/quota_hook.py" "${TARGET_DIR}/quota_hook.py"
 cp "${REPO_DIR}/server.py" "${TARGET_DIR}/server.py"
 cp "${REPO_DIR}/requirements.txt" "${TARGET_DIR}/requirements.txt"
 cp "${REPO_DIR}/assets/logo.svg" "${TARGET_DIR}/assets/logo.svg"
@@ -45,6 +47,27 @@ cat > "${TARGET_DIR}/mcp_config.json" <<EOF
 }
 EOF
 
+cat > "${TARGET_DIR}/hooks.json" <<EOF
+{
+  "agy-context-quota-ledger": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"${PYTHON_BIN}\" \"${TARGET_DIR}/quota_hook.py\"",
+        "timeout": 4
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"${PYTHON_BIN}\" \"${TARGET_DIR}/quota_hook.py\"",
+        "timeout": 4
+      }
+    ]
+  }
+}
+EOF
+
 echo ""
-echo "Installed successfully!"
+echo "Installed successfully! (v1.4.0 with real-time 5h Quota Ledger hooks)"
 echo "Open Antigravity -> side pane '+' menu, left sidebar -> Context Insight, or type /context in chat."

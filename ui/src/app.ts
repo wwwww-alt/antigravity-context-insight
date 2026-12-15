@@ -277,7 +277,13 @@ interface SessionTableRow {
   cacheHitRate: number;
   hasCacheReporting?: boolean;
   peakContext: number;
+  quotaBucket?: 'gemini' | 'claude' | '';
   geminiQuotaPct: number;
+  quotaMeasuredPct?: number;
+  quotaEstimatedPct?: number;
+  quotaSource?: 'measured' | 'hybrid' | 'estimated' | 'none';
+  quotaCoveragePct?: number;
+  quotaSamples?: number;
   windowQuotaPct: number;
   inCurrentWindow: boolean;
   stats: SessionDetail['stats'];
@@ -301,6 +307,9 @@ interface ProjectRow {
   cacheHitRate: number;
   hasCacheReporting?: boolean;
   geminiQuotaPct: number;
+  quotaMeasuredPct?: number;
+  quotaEstimatedPct?: number;
+  quotaSource?: 'measured' | 'hybrid' | 'estimated' | 'none';
   peakContext: number;
   lastTs: string;
 }
@@ -314,8 +323,30 @@ interface InsightsData {
     remainingPct: number | null;
     consumedPct: number | null;
     resetTime: string;
+    tier?: string;
     calibrated: boolean;
     tokensPer1Pct: number;
+    ledgerEnabled?: boolean;
+    ledgerSamples?: number;
+    regressionFitted?: boolean;
+    regressionR2?: number;
+    regressionSamples?: number;
+    relWeights?: { in: number; cache: number; out: number };
+    buckets?: Record<
+      string,
+      {
+        available: boolean;
+        remainingPct: number | null;
+        consumedPct: number | null;
+        resetTime: string;
+        calibrated: boolean;
+        tokensPer1Pct: number;
+        windowCount?: number;
+        regressionFitted?: boolean;
+        regressionR2?: number;
+        regressionSamples?: number;
+      }
+    >;
   };
   kpi: {
     sessions: number;
@@ -460,7 +491,7 @@ const state = {
   toastTimer: 0,
 };
 
-const app = new App({ name: 'Context Insight', version: '1.3.0' }, {});
+const app = new App({ name: 'Context Insight', version: '1.4.0' }, {});
 
 function esc(v: unknown): string {
   return String(v ?? '')
@@ -1939,11 +1970,11 @@ function renderContextView(): string {
             <span class="card-sub">悬停柱子查看详细步骤卡 · 点击固定步骤并联动下方浏览器（✂压缩 ⇄切模 🧩技能 🤖子Agent ✅任务 ❓提问 ⏱最慢 📈暴涨）</span>
           </div>
           <div class="seg-group">
-            <button class="chip ${state.trendGranularity === 'step' ? 'active' : ''}" data-action="trend-gran" data-val="step">Step</button>
-            <button class="chip ${state.trendGranularity === 'turn' ? 'active' : ''}" data-action="trend-gran" data-val="turn">Turn</button>
+            <button class="chip ${state.trendGranularity === 'step' ? 'active' : ''}" data-action="trend-gran" data-val="step" title="按单次模型调用步骤展示">按步</button>
+            <button class="chip ${state.trendGranularity === 'turn' ? 'active' : ''}" data-action="trend-gran" data-val="turn" title="按用户对话轮次汇总展示">按轮</button>
             <span class="sep"></span>
-            <button class="chip ${!state.trendOverview && state.trendMode === 'total' ? 'active' : ''}" data-action="trend-mode" data-val="total">Total</button>
-            <button class="chip ${!state.trendOverview && state.trendMode === 'delta' ? 'active' : ''}" data-action="trend-mode" data-val="delta">Delta ±</button>
+            <button class="chip ${!state.trendOverview && state.trendMode === 'total' ? 'active' : ''}" data-action="trend-mode" data-val="total" title="展示每步上下文总占用">总量</button>
+            <button class="chip ${!state.trendOverview && state.trendMode === 'delta' ? 'active' : ''}" data-action="trend-mode" data-val="delta" title="展示每步上下文净增减变化">增量 ±</button>
             <button class="chip ${state.trendOverview ? 'active' : ''}" data-action="toggle-overview">总览</button>
             <span class="sep"></span>
             <button type="button" class="picker-btn picker-xs ${state.openPickerId === 'curve' ? 'open' : ''}" data-action="open-picker" data-picker="curve" aria-haspopup="listbox" aria-expanded="${state.openPickerId === 'curve'}" title="切换右轴叠加指标曲线">
@@ -2227,17 +2258,84 @@ function renderMetricDisplay(row: {
   }
 }
 
-function renderSessionTableRow(r: SessionTableRow, isChild = false, hostToday?: string): string {
+function renderQuotaCell(opts: {
+  pct: number;
+  measuredPct?: number;
+  estimatedPct?: number;
+  source?: string;
+  coveragePct?: number;
+  samples?: number;
+  bucket?: string;
+  inCurrentWindow?: boolean;
+  windowQuotaPct?: number;
+  tokensPer1Pct?: number;
+}): { html: string; tip: string } {
+  const pct = Number(opts.pct || 0);
+  const src = opts.source || (pct > 0 ? 'estimated' : 'none');
+  const bucketLbl = opts.bucket === 'claude' ? 'Claude' : 'Gemini';
+  const barW = Math.min(100, Math.max(pct > 0 ? 4 : 0, pct));
+  const barCls = opts.bucket === 'claude' ? 'quota-bar claude' : 'quota-bar';
+
+  let tip = '';
+  let badge = '';
+  let valText = '—';
+  let valCls = '';
+
+  if (pct > 0) {
+    if (src === 'measured') {
+      valText = `${pct.toFixed(2)}%`;
+      badge = `<span class="q-dot q-measured" title="实时差分记账实测"></span>`;
+      tip = `【官方实时差分实测】${bucketLbl} 5h 额度累计扣减 ${pct.toFixed(2)}%（采样 ${opts.samples || 1} 次，覆盖率 ${Number(opts.coveragePct || 100).toFixed(0)}%）`;
+    } else if (src === 'hybrid') {
+      valText = `~${pct.toFixed(1)}%`;
+      valCls = 'q-hybrid-txt';
+      badge = `<span class="q-dot q-hybrid" title="部分实测 + 部分校准估算"></span>`;
+      tip = `【混合统计】${bucketLbl} 5h 额度：账本实测 ${Number(opts.measuredPct || 0).toFixed(2)}% + 记账前估算 ${Number(opts.estimatedPct || 0).toFixed(1)}%（实测覆盖 ${Number(opts.coveragePct || 0).toFixed(0)}%）`;
+    } else {
+      valText = `≈ ${pct.toFixed(1)}%`;
+      valCls = 'q-est-txt';
+      tip = `【历史校准估算】${bucketLbl} 5h 额度约 ${pct.toFixed(1)}%（按持久化校准基准 ${opts.tokensPer1Pct ? `~${fmtTok(opts.tokensPer1Pct)}/1%` : '加权等效 Token'} 反推，仅供横向参考）`;
+    }
+    if (opts.inCurrentWindow) {
+      tip += ` · 当前 5h 窗口内约占 ${Number(opts.windowQuotaPct || 0).toFixed(1)}%`;
+    }
+  }
+
+  const bucketChip =
+    opts.bucket === 'claude' && pct > 0 ? `<span class="q-bucket-tag">Claude</span>` : '';
+  const winDot =
+    opts.inCurrentWindow && src !== 'measured'
+      ? '<span class="win-dot" title="当前 5h 额度窗口内活跃"></span>'
+      : '';
+
+  const html = `
+    <div class="quota-top">
+      ${bucketChip}${badge}${winDot}
+      <strong class="${valCls}">${valText}</strong>
+    </div>
+    ${pct > 0 ? `<div class="${barCls}"><span style="width:${barW.toFixed(1)}%"></span></div>` : ''}
+  `;
+  return { html, tip };
+}
+
+function renderSessionTableRow(r: SessionTableRow, isChild = false, hostToday?: string, tokensPer1Pct?: number): string {
   const hasChildren = !isChild && (r.childCount || 0) > 0;
   const expanded = hasChildren && state.expandedParentIds.has(r.conversationId);
   const cacheReported = r.hasCacheReporting !== false && (r.cacheRead > 0 || r.hasCacheReporting === true);
   const lowCache = cacheReported && r.cacheHitRate < 80;
   const metric = renderMetricDisplay(r);
-  const gPct = Number(r.geminiQuotaPct || 0);
-  const gBarW = Math.min(100, Math.max(gPct > 0 ? 4 : 0, gPct));
-  const quotaTip = r.inCurrentWindow
-    ? `本次会话累计等效约占单次 5h Gemini 额度的 ${gPct.toFixed(1)}%（当前 5h 窗口内占比 ${Number(r.windowQuotaPct || 0).toFixed(1)}%）`
-    : `估算约占单次 5h Gemini 额度的 ${gPct.toFixed(1)}%（按加权等效 Token 校准）`;
+  const qCell = renderQuotaCell({
+    pct: r.geminiQuotaPct,
+    measuredPct: r.quotaMeasuredPct,
+    estimatedPct: r.quotaEstimatedPct,
+    source: r.quotaSource,
+    coveragePct: r.quotaCoveragePct,
+    samples: r.quotaSamples,
+    bucket: r.quotaBucket,
+    inCurrentWindow: r.inCurrentWindow,
+    windowQuotaPct: r.windowQuotaPct,
+    tokensPer1Pct,
+  });
 
   const rowHtml = `
     <tr class="st-row ${isChild ? 'st-child' : ''}" data-action="open-session" data-id="${esc(r.conversationId)}">
@@ -2271,19 +2369,15 @@ function renderSessionTableRow(r: SessionTableRow, isChild = false, hostToday?: 
         ${renderTokenMixBar(r.inputBilled, r.cacheRead, r.outputTokens)}
       </td>
       <td class="col-num ${lowCache ? 'txt-warn' : ''}" title="${cacheReported ? '' : '该会话模型未上报缓存读取'}">${cacheReported ? `${r.cacheHitRate.toFixed(1)}%` : '—'}</td>
-      <td class="col-quota" title="${esc(quotaTip)}">
-        <div class="quota-top">
-          ${r.inCurrentWindow ? '<span class="win-dot" title="当前 5h 额度窗口内活跃"></span>' : ''}
-          <strong>${gPct > 0 ? `${gPct.toFixed(1)}%` : '—'}</strong>
-        </div>
-        ${gPct > 0 ? `<div class="quota-bar"><span style="width:${gBarW.toFixed(1)}%"></span></div>` : ''}
+      <td class="col-quota" title="${esc(qCell.tip)}">
+        ${qCell.html}
       </td>
       <td class="col-time">${esc(fmtRelativeTime(r.lastTs, hostToday))}</td>
     </tr>
   `;
 
   if (!expanded || !r.children?.length) return rowHtml;
-  return rowHtml + r.children.map((ch) => renderSessionTableRow(ch, true, hostToday)).join('');
+  return rowHtml + r.children.map((ch) => renderSessionTableRow(ch, true, hostToday, tokensPer1Pct)).join('');
 }
 
 function renderInsightsView(): string {
@@ -2409,14 +2503,23 @@ function renderInsightsView(): string {
           <div class="kpi-sub">${kpi.modelSteps} 次模型调用 · ${kpi.userTurns} 轮对话</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-lbl">Gemini 5h 实时额度</div>
+          <div class="kpi-lbl">5h 实时额度${quota?.tier ? ` · ${esc(quota.tier)}` : ''}</div>
           <div class="kpi-val ${quota?.available && (quota.consumedPct || 0) >= 80 ? 'txt-warn' : ''}">${
-            quota?.available ? `已用 ${quota.consumedPct}%` : `约 ${totalRangeQuota.toFixed(0)}%`
+            quota?.available ? `已用 ${quota.consumedPct}%` : `≈ ${totalRangeQuota.toFixed(0)}%`
           }</div>
           <div class="kpi-sub">${
             quota?.available
-              ? `剩余 <strong>${quota.remainingPct}%</strong>${resetHint ? ` · ${esc(resetHint)}` : ''}`
-              : '按加权等效 Token 估算（未连 LS）'
+              ? `Gemini 剩 <strong>${quota.remainingPct}%</strong>${resetHint ? ` · ${esc(resetHint)}` : ''}${
+                  quota.buckets?.claude?.available ? ` · Claude 剩 <strong>${Math.round(quota.buckets.claude.remainingPct ?? 100)}%</strong>` : ''
+                }`
+              : `持久化基准 ~${fmtTok(quota?.tokensPer1Pct || 110000)}/1%（未连 LS）`
+          }</div>
+          <div class="kpi-sub q-cal-sub">${
+            quota?.regressionFitted
+              ? `● 账本回归权重已拟合 (R²=${(quota.regressionR2 || 0).toFixed(2)} · ${quota.regressionSamples || 0} 样本)`
+              : quota?.ledgerEnabled
+                ? `● 差分记账运行中${(quota.ledgerSamples || 0) > 0 ? ` (${quota.ledgerSamples} 笔)` : ''} · 基准 ~${fmtTok(quota.tokensPer1Pct || 110000)}/1%`
+                : ''
           }</div>
         </div>
         <div class="kpi-card">
@@ -2430,7 +2533,7 @@ function renderInsightsView(): string {
         <div class="st-header">
           <div>
             <h2>按会话与项目统计</h2>
-            <div class="card-sub">同名项目已合并大小写并折叠 /tmp，支持父会话展开子 Agent 轨迹</div>
+            <div class="card-sub">同名项目已合并大小写并折叠 /tmp，支持父会话展开子 Agent · 额度列：<span class="q-dot q-measured"></span> 实时差分实测 · <span class="q-dot q-hybrid"></span> 部分实测 · ≈ 历史校准估算</div>
           </div>
           <div class="view-switch">
             <button class="sw-btn ${state.insightsViewMode === 'sessions' ? 'active' : ''}" data-action="ins-view-mode" data-val="sessions">会话明细</button>
@@ -2480,12 +2583,12 @@ function renderInsightsView(): string {
                         <th class="col-num">调用</th>
                         <th class="col-consume">消耗与构成</th>
                         <th class="col-num">缓存命中</th>
-                        <th class="col-quota">Gemini 额度</th>
+                        <th class="col-quota">5h 额度</th>
                         <th class="col-time">最近活跃</th>
                       </tr>
                     </thead>
                     <tbody>
-                      ${sessList.map((r) => renderSessionTableRow(r, false, hostToday)).join('')}
+                      ${sessList.map((r) => renderSessionTableRow(r, false, hostToday, quota?.tokensPer1Pct)).join('')}
                     </tbody>
                   </table>`
               : projList.length === 0
@@ -2498,7 +2601,7 @@ function renderInsightsView(): string {
                         <th class="col-num">调用</th>
                         <th class="col-consume">消耗与构成</th>
                         <th class="col-num">缓存命中</th>
-                        <th class="col-quota">Gemini 额度</th>
+                        <th class="col-quota">5h 额度</th>
                         <th class="col-time">最近活跃</th>
                       </tr>
                     </thead>
@@ -2508,7 +2611,13 @@ function renderInsightsView(): string {
                           const metric = renderMetricDisplay(p);
                           const pCacheReported = p.hasCacheReporting !== false && (p.cacheRead > 0 || p.hasCacheReporting === true);
                           const lowCache = pCacheReported && p.cacheHitRate < 80;
-                          const gBarW = Math.min(100, Math.max(p.geminiQuotaPct > 0 ? 4 : 0, p.geminiQuotaPct));
+                          const pqCell = renderQuotaCell({
+                            pct: p.geminiQuotaPct,
+                            measuredPct: p.quotaMeasuredPct,
+                            estimatedPct: p.quotaEstimatedPct,
+                            source: p.quotaSource,
+                            tokensPer1Pct: quota?.tokensPer1Pct,
+                          });
                           return `
                             <tr class="st-row" data-action="drill-project" data-val="${esc(p.projectKey)}">
                               <td class="col-session">
@@ -2533,9 +2642,8 @@ function renderInsightsView(): string {
                                 ${renderTokenMixBar(p.inputBilled, p.cacheRead, p.outputTokens)}
                               </td>
                               <td class="col-num ${lowCache ? 'txt-warn' : ''}">${pCacheReported ? `${p.cacheHitRate.toFixed(1)}%` : '—'}</td>
-                              <td class="col-quota">
-                                <div class="quota-top"><strong>${p.geminiQuotaPct > 0 ? `${p.geminiQuotaPct.toFixed(1)}%` : '—'}</strong></div>
-                                ${p.geminiQuotaPct > 0 ? `<div class="quota-bar"><span style="width:${gBarW.toFixed(1)}%"></span></div>` : ''}
+                              <td class="col-quota" title="${esc(pqCell.tip)}">
+                                ${pqCell.html}
                               </td>
                               <td class="col-time">${esc(fmtRelativeTime(p.lastTs, hostToday))}</td>
                             </tr>`;

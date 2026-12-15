@@ -12,6 +12,8 @@ New-Item -ItemType Directory -Force `
 
 Copy-Item (Join-Path $RepoDir "plugin.json") (Join-Path $TargetDir "plugin.json") -Force
 Copy-Item (Join-Path $RepoDir "analytics.py") (Join-Path $TargetDir "analytics.py") -Force
+Copy-Item (Join-Path $RepoDir "quota_ledger.py") (Join-Path $TargetDir "quota_ledger.py") -Force
+Copy-Item (Join-Path $RepoDir "quota_hook.py") (Join-Path $TargetDir "quota_hook.py") -Force
 Copy-Item (Join-Path $RepoDir "server.py") (Join-Path $TargetDir "server.py") -Force
 Copy-Item (Join-Path $RepoDir "requirements.txt") (Join-Path $TargetDir "requirements.txt") -Force
 Copy-Item (Join-Path $RepoDir "assets\logo.svg") (Join-Path $TargetDir "assets\logo.svg") -Force
@@ -53,6 +55,30 @@ $McpConfig = @{
 
 Set-Content -Path (Join-Path $TargetDir "mcp_config.json") -Value $McpConfig -Encoding UTF8
 
+# Generate non-blocking event hooks for real-time 5h quota differential ledger
+$HookPyWin = Join-Path $TargetDir "quota_hook.py"
+$HookCmd = "cmd.exe /d /v:off /s /c `"`"$PythonExe`" `"$HookPyWin`"`""
+$HooksConfig = @{
+  "agy-context-quota-ledger" = @{
+    PreInvocation = @(
+      @{
+        type = "command"
+        command = $HookCmd
+        timeout = 4
+      }
+    )
+    Stop = @(
+      @{
+        type = "command"
+        command = $HookCmd
+        timeout = 4
+      }
+    )
+  }
+} | ConvertTo-Json -Depth 6
+
+Set-Content -Path (Join-Path $TargetDir "hooks.json") -Value $HooksConfig -Encoding UTF8
+
 Write-Host ""
-Write-Host "Installed successfully!"
+Write-Host "Installed successfully! (v1.4.0 with real-time 5h Quota Ledger hooks)"
 Write-Host "Open Antigravity -> side pane '+' menu, left sidebar -> Context Insight, or type /context in chat."

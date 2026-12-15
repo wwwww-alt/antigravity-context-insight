@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
+import quota_ledger
+
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
 CONVERSATION_DB = Path.home() / ".gemini" / "antigravity" / "conversation_summaries.db"
 PROJECTS_DIR = Path.home() / ".gemini" / "config" / "projects"
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
-SUMMARY_CACHE_FILE = CACHE_DIR / "insights_summary_v3.json"
-SUMMARY_CACHE_VERSION = 3
+SUMMARY_CACHE_FILE = CACHE_DIR / "insights_summary_v4.json"
+SUMMARY_CACHE_VERSION = 4
 DSH_PROJCACHE_DIR = Path.home() / ".dsh" / "storages" / "session_projcache" / "sessions"
 MONITOR_RESULT_FILE_RE = re.compile(r"(monitor-result-[0-9a-f]+)(?:\.json)?", re.IGNORECASE)
 MONITOR_EXEC_RE = re.compile(r"派单\s+([^\s：:]+)[：:]\s*([A-Za-z]+)")
@@ -687,6 +689,11 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
     gemini_input_billed = 0
     gemini_cache_read = 0
     gemini_output_tokens = 0
+    gemini_steps = 0
+    claude_input_billed = 0
+    claude_cache_read = 0
+    claude_output_tokens = 0
+    claude_steps = 0
     peak_context = 0
     current_context = 0
     user_turns = 0
@@ -711,6 +718,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
     external_workers_map: dict[str, dict[str, Any]] = {}
     fleet_events: list[dict[str, Any]] = []
     gemini_step_records: list[tuple[str, int]] = []  # (ts, weighted_tokens)
+    claude_step_records: list[tuple[str, int]] = []  # (ts, weighted_tokens)
     conv_dir = path.parents[2] if len(path.parents) >= 3 else path.parent
 
     # Pre-scan inline Monitor receipt JSONs that were read via read_file (survives receipt pruning)
@@ -936,13 +944,23 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             total_input_billed += in_tok
             total_cache_read += cache_tok
             total_output_tokens += out_tok
-            if _is_gemini_model(model):
+            bucket_k = quota_ledger.classify_bucket(model)
+            if bucket_k == "gemini":
                 gemini_input_billed += in_tok
                 gemini_cache_read += cache_tok
                 gemini_output_tokens += out_tok
+                gemini_steps += 1
                 w_step = _weighted_tokens(in_tok, cache_tok, out_tok)
                 if ts and w_step > 0:
                     gemini_step_records.append((ts, w_step))
+            elif bucket_k == "claude":
+                claude_input_billed += in_tok
+                claude_cache_read += cache_tok
+                claude_output_tokens += out_tok
+                claude_steps += 1
+                w_step = _weighted_tokens(in_tok, cache_tok, out_tok)
+                if ts and w_step > 0:
+                    claude_step_records.append((ts, w_step))
 
             if prompt_tok > peak_context:
                 peak_context = prompt_tok
@@ -1895,6 +1913,12 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
     )
     weighted_tok = _weighted_tokens(total_input_billed, total_cache_read, total_output_tokens)
     gemini_weighted_tok = _weighted_tokens(gemini_input_billed, gemini_cache_read, gemini_output_tokens)
+    claude_weighted_tok = _weighted_tokens(claude_input_billed, claude_cache_read, claude_output_tokens)
+    primary_quota_bucket = (
+        "gemini"
+        if gemini_steps >= claude_steps and gemini_steps > 0
+        else ("claude" if claude_steps > 0 else "")
+    )
     current_comp = step_series[-1]["composition"] if step_series else cum
 
     detail = {
@@ -1926,6 +1950,16 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             "totalTokens": total_input_billed + total_cache_read + total_output_tokens,
             "weightedTokens": weighted_tok,
             "geminiWeightedTokens": gemini_weighted_tok,
+            "claudeWeightedTokens": claude_weighted_tok,
+            "geminiInputBilled": gemini_input_billed,
+            "geminiCacheRead": gemini_cache_read,
+            "geminiOutputTokens": gemini_output_tokens,
+            "geminiSteps": gemini_steps,
+            "claudeInputBilled": claude_input_billed,
+            "claudeCacheRead": claude_cache_read,
+            "claudeOutputTokens": claude_output_tokens,
+            "claudeSteps": claude_steps,
+            "quotaBucket": primary_quota_bucket,
             "cacheHitRate": cache_hit_rate,
             "hasCacheReporting": has_cache_reporting,
             "subagentCount": len(spawned_children) + len(external_workers),
@@ -1961,6 +1995,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         "externalWorkers": external_workers,
         "fleetEvents": fleet_events[-300:],
         "_geminiStepRecords": gemini_step_records,
+        "_claudeStepRecords": claude_step_records,
     }
 
     _DETAIL_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, detail)
@@ -2002,6 +2037,7 @@ def _extract_summary_from_detail(d: dict[str, Any], mtime_ns: int, size: int) ->
         "dailyCalls": d["dailyCalls"],
         "spawnedChildren": d["spawnedChildren"],
         "_geminiStepRecords": d.get("_geminiStepRecords", []),
+        "_claudeStepRecords": d.get("_claudeStepRecords", []),
     }
 
 
@@ -2315,32 +2351,78 @@ def build_fleet_payload(
 
 
 def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[str, Any]:
+    # Capture a fresh real-time differential ledger snapshot on Insights open (fast ~15ms loopback)
+    try:
+        quota_ledger.record_snapshot(event="insights_open", timeout=0.9)
+    except Exception:
+        pass
+
     details = _load_recent_summaries(limit=160)
     ls_meta = _fetch_ls_trajectories()
-    live_quota = _fetch_live_gemini_quota()
+    live_all = quota_ledger.fetch_live_buckets(timeout=1.2)
+    live_buckets = live_all.get("buckets") or {}
+    tier_name = str(live_all.get("tier") or "")
+    live_gemini = live_buckets.get("gemini") or {
+        "available": False,
+        "remainingPct": None,
+        "consumedPct": None,
+        "resetTime": "",
+        "windowStartIso": "",
+        "windowEndIso": "",
+    }
+    live_claude = live_buckets.get("claude") or {
+        "available": False,
+        "remainingPct": None,
+        "consumedPct": None,
+        "resetTime": "",
+        "windowStartIso": "",
+        "windowEndIso": "",
+    }
     parent_of = _build_parent_index(details)
-    by_id = {d["conversationId"]: d for d in details}
 
-    # Calibrate weighted Gemini tokens per 1% of a 5h quota window using live GetUserStatus
-    tokens_per_1pct = 380_000.0
-    calibrated = False
-    win_start_dt = _parse_iso(live_quota.get("windowStartIso") or "")
-    win_end_dt = _parse_iso(live_quota.get("windowEndIso") or "")
-    session_window_weighted: dict[str, int] = defaultdict(int)
-    if live_quota.get("available") and win_start_dt and win_end_dt:
-        total_win_weighted = 0
-        for d in details:
-            cid = d["conversationId"]
-            for step_ts, w_tok in d.get("_geminiStepRecords", []):
-                sdt = _parse_iso(step_ts)
-                if sdt and win_start_dt <= sdt <= win_end_dt:
-                    session_window_weighted[cid] += w_tok
-                    total_win_weighted += w_tok
-        consumed_pct = float(live_quota.get("consumedPct") or 0.0)
-        if consumed_pct >= 1.0 and total_win_weighted >= 50_000:
-            raw_unit = total_win_weighted / consumed_pct
-            tokens_per_1pct = max(120_000.0, min(1_800_000.0, raw_unit))
-            calibrated = True
+    # Compute per-bucket window tokens and persist rolling window calibration
+    session_window_weighted: dict[str, dict[str, int]] = {"gemini": defaultdict(int), "claude": defaultdict(int)}
+    for bname, lb in (("gemini", live_gemini), ("claude", live_claude)):
+        ws = _parse_iso(lb.get("windowStartIso") or "")
+        we = _parse_iso(lb.get("windowEndIso") or "")
+        rec_key = "_geminiStepRecords" if bname == "gemini" else "_claudeStepRecords"
+        if lb.get("available") and ws and we:
+            total_win_w = 0
+            for d in details:
+                cid = d["conversationId"]
+                for step_ts, w_tok in d.get(rec_key, []):
+                    sdt = _parse_iso(step_ts)
+                    if sdt and ws <= sdt <= we:
+                        session_window_weighted[bname][cid] += w_tok
+                        total_win_w += w_tok
+            consumed_pct = float(lb.get("consumedPct") or 0.0)
+            quota_ledger.update_window_calibration(
+                bname,
+                str(lb.get("resetTime") or ""),
+                tier_name,
+                consumed_pct,
+                total_win_w,
+            )
+
+    cal = quota_ledger.load_calibration()
+    ledger_state = quota_ledger.load_state()
+    measured_map = ledger_state.get("sessionMeasured") or {}
+
+    gem_cal = cal.get("gemini") or {}
+    gem_reg = gem_cal.get("regression") or {}
+    gem_unit = float(gem_cal.get("tokensPer1Pct") or quota_ledger.DEFAULT_TOKENS_PER_1PCT["gemini"])
+    gem_calibrated = bool(gem_reg.get("fitted") or (gem_cal.get("windowRecords") or {}))
+
+    cla_cal = cal.get("claude") or {}
+    cla_reg = cla_cal.get("regression") or {}
+    cla_unit = float(cla_cal.get("tokensPer1Pct") or quota_ledger.DEFAULT_TOKENS_PER_1PCT["claude"])
+    cla_calibrated = bool(cla_reg.get("fitted") or (cla_cal.get("windowRecords") or {}))
+
+    total_ledger_samples = sum(
+        int((v.get("gemini") or {}).get("samples") or 0) + int((v.get("claude") or {}).get("samples") or 0)
+        for v in measured_map.values()
+        if isinstance(v, dict)
+    )
 
     now_local = datetime.now().astimezone()
     today_str = now_local.strftime("%Y-%m-%d")
@@ -2409,10 +2491,29 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             proj = ls_meta[parent_id].get("project") or proj
             proj_key = ls_meta[parent_id].get("projectKey") or proj_key
 
-        gw = st["geminiWeightedTokens"]
-        g_pct = round(gw / tokens_per_1pct, 1) if gw > 0 else 0.0
-        win_w = session_window_weighted.get(cid, 0)
-        win_pct = round(win_w / tokens_per_1pct, 1) if win_w > 0 else 0.0
+        q_bucket = str(st.get("quotaBucket") or ("gemini" if st.get("geminiWeightedTokens", 0) > 0 else ""))
+        if q_bucket == "claude":
+            b_in = int(st.get("claudeInputBilled") or 0)
+            b_cache = int(st.get("claudeCacheRead") or 0)
+            b_out = int(st.get("claudeOutputTokens") or 0)
+            b_steps = int(st.get("claudeSteps") or 0)
+            b_unit = cla_unit
+        elif q_bucket == "gemini":
+            b_in = int(st.get("geminiInputBilled") or st.get("totalInputBilled") or 0)
+            b_cache = int(st.get("geminiCacheRead") or st.get("totalCacheRead") or 0)
+            b_out = int(st.get("geminiOutputTokens") or st.get("totalOutputTokens") or 0)
+            b_steps = int(st.get("geminiSteps") or st.get("modelSteps") or 0)
+            b_unit = gem_unit
+        else:
+            b_in = b_cache = b_out = b_steps = 0
+            b_unit = gem_unit
+
+        qres = quota_ledger.compute_session_quota(
+            cid, q_bucket, b_in, b_cache, b_out, b_steps, cal, measured_map
+        )
+        g_pct = round(float(qres["pct"]), 2)
+        win_w = session_window_weighted.get(q_bucket, {}).get(cid, 0) if q_bucket else 0
+        win_pct = round(win_w / b_unit, 2) if (win_w > 0 and b_unit > 0) else 0.0
 
         return {
             "conversationId": cid,
@@ -2437,7 +2538,13 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             "cacheHitRate": st["cacheHitRate"],
             "hasCacheReporting": bool(st.get("hasCacheReporting", st["totalCacheRead"] > 0)),
             "peakContext": st["peakContext"],
+            "quotaBucket": q_bucket,
             "geminiQuotaPct": g_pct,
+            "quotaMeasuredPct": qres["measuredPct"],
+            "quotaEstimatedPct": qres["estimatedPct"],
+            "quotaSource": qres["source"],
+            "quotaCoveragePct": qres["coveragePct"],
+            "quotaSamples": qres["samples"],
             "windowQuotaPct": win_pct,
             "inCurrentWindow": win_w > 0,
             "stats": st,
@@ -2493,8 +2600,11 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             roll_out = row["outputTokens"] + sum(c["outputTokens"] for c in ch_list)
             roll_total = roll_in + roll_cache + roll_out
             roll_weighted = row["weightedTokens"] + sum(c["weightedTokens"] for c in ch_list)
-            roll_gpct = round(row["geminiQuotaPct"] + sum(c["geminiQuotaPct"] for c in ch_list), 1)
-            roll_wpct = round(row["windowQuotaPct"] + sum(c["windowQuotaPct"] for c in ch_list), 1)
+            roll_gpct = round(row["geminiQuotaPct"] + sum(c["geminiQuotaPct"] for c in ch_list), 2)
+            roll_mpct = round(row["quotaMeasuredPct"] + sum(c["quotaMeasuredPct"] for c in ch_list), 2)
+            roll_epct = round(row["quotaEstimatedPct"] + sum(c["quotaEstimatedPct"] for c in ch_list), 2)
+            roll_samples = row["quotaSamples"] + sum(c["quotaSamples"] for c in ch_list)
+            roll_wpct = round(row["windowQuotaPct"] + sum(c["windowQuotaPct"] for c in ch_list), 2)
             roll_prompt = roll_in + roll_cache
             row["calls"] = roll_calls
             row["inputBilled"] = roll_in
@@ -2505,6 +2615,17 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             row["cacheHitRate"] = round((roll_cache / roll_prompt) * 100.0, 1) if roll_prompt > 0 else 0.0
             row["hasCacheReporting"] = roll_cache > 0
             row["geminiQuotaPct"] = roll_gpct
+            row["quotaMeasuredPct"] = roll_mpct
+            row["quotaEstimatedPct"] = roll_epct
+            row["quotaSamples"] = roll_samples
+            if roll_gpct <= 0:
+                row["quotaSource"] = "none"
+            elif roll_mpct > 0 and roll_epct <= 0.01:
+                row["quotaSource"] = "measured"
+            elif roll_mpct > 0:
+                row["quotaSource"] = "hybrid"
+            else:
+                row["quotaSource"] = "estimated"
             row["windowQuotaPct"] = roll_wpct
             row["inCurrentWindow"] = row["inCurrentWindow"] or any(c["inCurrentWindow"] for c in ch_list)
             if ch_list:
@@ -2531,6 +2652,8 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
                 "totalTokens": 0,
                 "weightedTokens": 0,
                 "geminiQuotaPct": 0.0,
+                "quotaMeasuredPct": 0.0,
+                "quotaEstimatedPct": 0.0,
                 "peakContext": 0,
                 "lastTs": "",
                 "_models": Counter(),
@@ -2544,7 +2667,9 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
         p["outputTokens"] += r["outputTokens"]
         p["totalTokens"] += r["totalTokens"]
         p["weightedTokens"] += r["weightedTokens"]
-        p["geminiQuotaPct"] = round(p["geminiQuotaPct"] + r["geminiQuotaPct"], 1)
+        p["geminiQuotaPct"] = round(p["geminiQuotaPct"] + r["geminiQuotaPct"], 2)
+        p["quotaMeasuredPct"] = round(p["quotaMeasuredPct"] + r.get("quotaMeasuredPct", 0.0), 2)
+        p["quotaEstimatedPct"] = round(p["quotaEstimatedPct"] + r.get("quotaEstimatedPct", 0.0), 2)
         p["peakContext"] = max(p["peakContext"], r["peakContext"])
         if r["lastTs"] > p["lastTs"]:
             p["lastTs"] = r["lastTs"]
@@ -2570,6 +2695,17 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
                 "cacheHitRate": round((p["cacheRead"] / prompt_sum_p) * 100.0, 1) if prompt_sum_p > 0 else 0.0,
                 "hasCacheReporting": p["cacheRead"] > 0,
                 "geminiQuotaPct": p["geminiQuotaPct"],
+                "quotaMeasuredPct": p["quotaMeasuredPct"],
+                "quotaEstimatedPct": p["quotaEstimatedPct"],
+                "quotaSource": (
+                    "none"
+                    if p["geminiQuotaPct"] <= 0
+                    else (
+                        "measured"
+                        if p["quotaMeasuredPct"] > 0 and p["quotaEstimatedPct"] <= 0.01
+                        else ("hybrid" if p["quotaMeasuredPct"] > 0 else "estimated")
+                    )
+                ),
                 "peakContext": p["peakContext"],
                 "lastTs": p["lastTs"],
             }
@@ -2585,9 +2721,45 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
         "dayFilter": day_filter,
         "hostToday": today_str,
         "quota": {
-            **live_quota,
-            "calibrated": calibrated,
-            "tokensPer1Pct": int(round(tokens_per_1pct)),
+            "available": bool(live_gemini.get("available")),
+            "remainingPct": round(float(live_gemini["remainingPct"]), 1) if live_gemini.get("remainingPct") is not None else None,
+            "consumedPct": round(float(live_gemini["consumedPct"]), 1) if live_gemini.get("consumedPct") is not None else None,
+            "resetTime": live_gemini.get("resetTime") or "",
+            "tier": tier_name,
+            "calibrated": gem_calibrated,
+            "tokensPer1Pct": int(round(gem_unit)),
+            "ledgerEnabled": True,
+            "ledgerSamples": total_ledger_samples,
+            "regressionFitted": bool(gem_reg.get("fitted")),
+            "regressionR2": float(gem_reg.get("r2") or 0.0),
+            "regressionSamples": int(gem_reg.get("sampleCount") or 0),
+            "relWeights": gem_reg.get("relWeights") or quota_ledger.DEFAULT_WEIGHTS,
+            "buckets": {
+                "gemini": {
+                    "available": bool(live_gemini.get("available")),
+                    "remainingPct": round(float(live_gemini["remainingPct"]), 2) if live_gemini.get("remainingPct") is not None else None,
+                    "consumedPct": round(float(live_gemini["consumedPct"]), 2) if live_gemini.get("consumedPct") is not None else None,
+                    "resetTime": live_gemini.get("resetTime") or "",
+                    "calibrated": gem_calibrated,
+                    "tokensPer1Pct": int(round(gem_unit)),
+                    "windowCount": len(gem_cal.get("windowRecords") or {}),
+                    "regressionFitted": bool(gem_reg.get("fitted")),
+                    "regressionR2": float(gem_reg.get("r2") or 0.0),
+                    "regressionSamples": int(gem_reg.get("sampleCount") or 0),
+                },
+                "claude": {
+                    "available": bool(live_claude.get("available")),
+                    "remainingPct": round(float(live_claude["remainingPct"]), 2) if live_claude.get("remainingPct") is not None else None,
+                    "consumedPct": round(float(live_claude["consumedPct"]), 2) if live_claude.get("consumedPct") is not None else None,
+                    "resetTime": live_claude.get("resetTime") or "",
+                    "calibrated": cla_calibrated,
+                    "tokensPer1Pct": int(round(cla_unit)),
+                    "windowCount": len(cla_cal.get("windowRecords") or {}),
+                    "regressionFitted": bool(cla_reg.get("fitted")),
+                    "regressionR2": float(cla_reg.get("r2") or 0.0),
+                    "regressionSamples": int(cla_reg.get("sampleCount") or 0),
+                },
+            },
         },
         "kpi": {
             "sessions": len(filtered),
