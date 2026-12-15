@@ -576,6 +576,54 @@ def _extract_program(cmdline: str) -> str:
     return "powershell"
 
 
+def _summarize_tool_arg(tname: str, targs: dict[str, Any]) -> str:
+    if not isinstance(targs, dict) or not targs:
+        return ""
+    if tname in ("read_file", "write_file", "edit_file"):
+        fpath = _unquote_arg(targs.get("Path") or targs.get("path"))
+        if fpath:
+            sm = SKILL_PATH_RE.search(fpath)
+            if sm:
+                return f"Skill:{sm.group(1)}"
+            return Path(fpath.replace("\\", "/")).name or fpath[-36:]
+    elif tname == "run_command":
+        s = _unquote_arg(targs.get("toolSummary")) or _unquote_arg(targs.get("CommandLine"))
+        return s.replace("\n", " ")[:44] if s else ""
+    elif tname == "grep_search":
+        q = _unquote_arg(targs.get("Query"))
+        sp = _unquote_arg(targs.get("SearchPath"))
+        base = Path(sp.replace("\\", "/")).name if sp else ""
+        return f"{q[:26]} ({base})" if q and base else (q[:38] or base)
+    elif tname == "find_by_name":
+        pat = _unquote_arg(targs.get("Pattern"))
+        sd = _unquote_arg(targs.get("SearchDirectory"))
+        base = Path(sd.replace("\\", "/")).name if sd else ""
+        return f"{pat[:24]} ({base})" if pat and base else (pat[:36] or base)
+    elif tname == "list_dir":
+        dp = _unquote_arg(targs.get("DirectoryPath"))
+        return Path(dp.replace("\\", "/")).name if dp else ""
+    elif tname == "search_web":
+        return _unquote_arg(targs.get("query"))[:40]
+    elif tname == "invoke_subagent":
+        return _unquote_arg(targs.get("Role")) or _unquote_arg(targs.get("TypeName"))
+    elif tname == "send_message":
+        rec = _unquote_arg(targs.get("Recipient"))
+        return rec[:10] if rec else ""
+    elif tname == "call_mcp_tool":
+        return _unquote_arg(targs.get("ToolName")) or _unquote_arg(targs.get("ServerName"))
+    elif tname == "update_steps":
+        st_list = targs.get("steps")
+        return f"{len(st_list)} 步" if isinstance(st_list, list) else ""
+    elif tname == "update_focus":
+        return _unquote_arg(targs.get("focus"))[:40]
+    for k, v in targs.items():
+        if isinstance(v, (str, int, float)) and str(v).strip():
+            sv = _unquote_arg(v).replace("\n", " ").strip()
+            if sv:
+                return sv[:36]
+    return ""
+
+
 def _discover_transcript_files() -> list[tuple[str, Path]]:
     if not BRAIN_DIR.is_dir():
         return []
@@ -683,12 +731,16 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
     pending_tools: list[dict[str, Any]] = []
     last_user_preview = ""
     last_user_id = ""
+    turn_opener_shown = False
     new_in_this_step: list[str] = []
     new_in_ids: list[str] = []
+    new_in_entries: list[dict[str, Any]] = []
     new_in_tokens = 0
+    skill_meta: dict[str, dict[str, Any]] = {}
     pending_errors: list[dict[str, Any]] = []
     prev_activity_dt: datetime | None = None
     prev_prompt = 0
+    prev_scaled: dict[str, int] | None = None
     baseline_system: int | None = None
     turn_index = 0
 
@@ -727,11 +779,22 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 title = u_text.splitlines()[0][:72]
             last_user_preview = u_text.replace("\n", " ")[:140]
             last_user_id = f"s{idx}"
+            turn_opener_shown = False
             media = row.get("media") or []
             tok = _est_tokens(raw_c) + len(media) * 320
             cum["user"] += tok
             new_in_this_step.append(f"用户消息 ({tok} tok)")
             new_in_ids.append(f"s{idx}")
+            new_in_entries.append(
+                {
+                    "tag": "用户",
+                    "label": last_user_preview[:72] or "(空消息)",
+                    "tokens": tok,
+                    "id": f"s{idx}",
+                    "kind": "user",
+                    "isOpener": True,
+                }
+            )
             new_in_tokens += tok
             browser_items.append(
                 {
@@ -774,6 +837,17 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
 
             new_in_this_step.append(f"{label} ({tok} tok)")
             new_in_ids.append(f"s{idx}")
+            msg_first_line = msg_body.splitlines()[0].strip()[:64] if msg_body else ""
+            new_in_entries.append(
+                {
+                    "tag": "子Agent" if is_subagent_msg else ("后台" if is_task_msg else "注入"),
+                    "label": f"{label}: {msg_first_line}" if msg_first_line else label,
+                    "tokens": tok,
+                    "id": f"s{idx}",
+                    "kind": "events",
+                    "isOpener": False,
+                }
+            )
             new_in_tokens += tok
             browser_items.append(
                 {
@@ -943,6 +1017,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 tcs = []
 
             tool_names_this_step: list[str] = []
+            calls_brief: list[dict[str, str]] = []
             pending_tools = []
             for tc in tcs:
                 if not isinstance(tc, dict):
@@ -952,6 +1027,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 tool_counter[tname] += 1
                 tool_calls_total += 1
                 tool_names_this_step.append(tname)
+                calls_brief.append({"name": tname, "arg": _summarize_tool_arg(tname, targs)})
                 op_ref: dict[str, Any] | None = None
 
                 if tname in ("read_file", "write_file", "edit_file"):
@@ -1201,6 +1277,18 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             added_tok_val = delta if delta > 0 else new_in_tokens
             removed_tok_val = abs(delta) if delta < 0 else 0
 
+            is_turn_first = not turn_opener_shown
+            turn_opener_shown = True
+            filtered_in_entries = [
+                x for x in new_in_entries if not (is_turn_first and x.get("isOpener"))
+            ]
+            cat_deltas: dict[str, int] = {}
+            if prev_scaled is not None and prev_prompt > 0 and prompt_tok > 0:
+                for ck in scaled:
+                    cd = scaled[ck] - prev_scaled.get(ck, 0)
+                    if cd != 0:
+                        cat_deltas[ck] = cd
+
             step_series.append(
                 {
                     "step": idx,
@@ -1213,8 +1301,10 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "inputTokens": in_tok,
                     "cacheReadTokens": cache_tok,
                     "outputTokens": out_tok,
-                    "cacheRate": round((cache_tok / prompt_tok) * 100, 1) if prompt_tok > 0 else 0.0,
+                    "cacheRate": round((cache_tok / prompt_tok) * 100, 1) if prompt_tok > 0 else None,
+                    "cacheRateValid": prompt_tok > 0,
                     "deltaTokens": delta,
+                    "categoryDeltas": cat_deltas,
                     "durationSec": step_dur_sec,
                     "throughputTps": throughput_tps,
                     "isModelSwitch": is_model_switch,
@@ -1227,10 +1317,27 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "removedTokens": removed_tok_val,
                     "composition": scaled,
                     "brief": {
-                        "user": last_user_preview,
-                        "userId": last_user_id,
+                        "isTurnFirst": is_turn_first,
+                        "user": last_user_preview if is_turn_first else "",
+                        "turnUser": last_user_preview,
+                        "userId": last_user_id if is_turn_first else "",
                         "inSummary": " · ".join(new_in_this_step[:4]) if new_in_this_step else "延续上一步上下文",
                         "inId": new_in_ids[-1] if new_in_ids else "",
+                        "inputs": [
+                            {
+                                "tag": x["tag"],
+                                "label": x["label"],
+                                "tokens": x["tokens"],
+                                "id": x["id"],
+                                "kind": x["kind"],
+                            }
+                            for x in filtered_in_entries[:4]
+                        ],
+                        "inputsMore": max(0, len(filtered_in_entries) - 4),
+                        "thinking": thinking.strip().replace("\n", " ")[:240] if thinking.strip() else "",
+                        "responseText": answer.strip().replace("\n", " ")[:240] if answer.strip() else "",
+                        "calls": calls_brief[:6],
+                        "callsMore": max(0, len(calls_brief) - 6),
                         "response": " | ".join(resp_parts) if resp_parts else "(空回复)",
                         "responseId": f"s{idx}",
                     },
@@ -1238,9 +1345,11 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             )
             new_in_this_step = []
             new_in_ids = []
+            new_in_entries = []
             new_in_tokens = 0
             if prompt_tok > 0:
                 prev_prompt = prompt_tok
+                prev_scaled = dict(scaled)
             if row_dt:
                 prev_activity_dt = row_dt
 
@@ -1562,7 +1671,46 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     }
                 )
 
-            new_in_this_step.append(f"{tname} 结果 ({tok} tok)")
+            skill_name_for_res = ""
+            if is_skill_read:
+                sm_res = SKILL_PATH_RE.search(_unquote_arg(targs.get("Path") or targs.get("path")))
+                if sm_res:
+                    skill_name_for_res = sm_res.group(1)
+                    smeta = skill_meta.setdefault(
+                        skill_name_for_res,
+                        {"name": skill_name_for_res, "lastStep": idx, "lastTs": ts, "browserId": f"s{idx}", "tokens": 0},
+                    )
+                    smeta["lastStep"] = idx
+                    smeta["lastTs"] = ts
+                    smeta["browserId"] = f"s{idx}"
+                    smeta["tokens"] += tok
+
+            if skill_name_for_res:
+                new_in_this_step.append(f"Skill: {skill_name_for_res} ({tok} tok)")
+                new_in_entries.append(
+                    {
+                        "tag": "Skill",
+                        "label": skill_name_for_res,
+                        "tokens": tok,
+                        "id": f"s{idx}",
+                        "kind": "skills",
+                        "isOpener": False,
+                    }
+                )
+            else:
+                arg_hint = _summarize_tool_arg(tname, targs)
+                in_lbl = f"{tname} › {arg_hint}" if arg_hint else tname
+                new_in_this_step.append(f"{in_lbl} ({tok} tok)")
+                new_in_entries.append(
+                    {
+                        "tag": "工具",
+                        "label": in_lbl,
+                        "tokens": tok,
+                        "id": f"s{idx}",
+                        "kind": "tools",
+                        "isOpener": False,
+                    }
+                )
             new_in_ids.append(f"s{idx}")
             new_in_tokens += tok
             browser_items.append(
@@ -1576,8 +1724,8 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                     "toolName": tname,
                     "status": status or "DONE",
                     "title": (
-                        f"Skill: {SKILL_PATH_RE.search(_unquote_arg(targs.get('Path'))).group(1)}"
-                        if is_skill_read
+                        f"Skill: {skill_name_for_res}"
+                        if skill_name_for_res
                         else f"{tname} 返回"
                     ),
                     "tokens": tok,
@@ -1590,13 +1738,21 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             if row_dt:
                 prev_activity_dt = row_dt
 
-    # Post-pass: mark longest step & biggest context jump on step_series
+    # Post-pass: cache reporting normalization (0% vs unreported) + longest step & biggest jump
+    has_cache_reporting = total_cache_read > 0
     if step_series:
         longest_idx = -1
         longest_val = 2.99
         jump_idx = -1
         jump_val = 1999
         for i_s, sp in enumerate(step_series):
+            if has_cache_reporting and (sp.get("promptTokens") or 0) > 0:
+                sp["cacheRateValid"] = True
+                if sp.get("cacheRate") is None:
+                    sp["cacheRate"] = 0.0
+            else:
+                sp["cacheRateValid"] = False
+                sp["cacheRate"] = None
             d_s = sp.get("durationSec")
             if isinstance(d_s, (int, float)) and d_s > longest_val:
                 longest_val = d_s
@@ -1611,6 +1767,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             step_series[jump_idx]["isBiggestJump"] = True
 
     turns_map: dict[int, dict[str, Any]] = {}
+    turn_first_user: dict[int, tuple[str, str]] = {}
     turn_milestones: dict[int, dict[str, dict[str, Any]]] = defaultdict(dict)
     turn_dur_sum: defaultdict[int, float] = defaultdict(float)
     turn_added_items: defaultdict[int, int] = defaultdict(int)
@@ -1621,6 +1778,9 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
 
     for s in step_series:
         tnum = s["turn"] or 1
+        if tnum not in turn_first_user:
+            sb = s.get("brief") or {}
+            turn_first_user[tnum] = (sb.get("user") or sb.get("turnUser") or "", sb.get("userId") or "")
         if isinstance(s.get("durationSec"), (int, float)):
             turn_dur_sum[tnum] += float(s["durationSec"])
         turn_added_items[tnum] += int(s.get("addedItems") or 0)
@@ -1636,6 +1796,8 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
                 turn_milestones[tnum][mk]["count"] += ms["count"]
             else:
                 turn_milestones[tnum][mk] = dict(ms)
+        t_u_txt, t_u_id = turn_first_user[tnum]
+        t_brief = {**(s.get("brief") or {}), "isTurnFirst": True, "user": t_u_txt, "userId": t_u_id}
         turns_map[tnum] = {
             "turn": tnum,
             "step": s["step"],
@@ -1647,10 +1809,11 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             "cacheReadTokens": s["cacheReadTokens"],
             "outputTokens": s["outputTokens"],
             "cacheRate": s["cacheRate"],
+            "cacheRateValid": s.get("cacheRateValid", False),
             "durationSec": round(turn_dur_sum[tnum], 2) if turn_dur_sum[tnum] > 0 else None,
             "throughputTps": s.get("throughputTps"),
             "composition": s["composition"],
-            "brief": s["brief"],
+            "brief": t_brief,
             "isCompaction": turn_has_compact[tnum],
             "isModelSwitch": turn_has_switch[tnum],
             "isLongestStep": False,
@@ -1662,10 +1825,20 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         }
     turn_series = []
     prev_t_tok = 0
+    prev_t_comp: dict[str, int] | None = None
     for tnum in sorted(turns_map):
         item = turns_map[tnum]
         item["deltaTokens"] = (item["promptTokens"] - prev_t_tok) if prev_t_tok > 0 else 0
+        if prev_t_comp is not None and prev_t_tok > 0 and item["promptTokens"] > 0:
+            item["categoryDeltas"] = {
+                ck: item["composition"][ck] - prev_t_comp.get(ck, 0)
+                for ck in item["composition"]
+                if item["composition"][ck] - prev_t_comp.get(ck, 0) != 0
+            }
+        else:
+            item["categoryDeltas"] = {}
         prev_t_tok = item["promptTokens"]
+        prev_t_comp = dict(item["composition"])
         turn_series.append(item)
 
     if turn_series:
@@ -1754,6 +1927,7 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
             "weightedTokens": weighted_tok,
             "geminiWeightedTokens": gemini_weighted_tok,
             "cacheHitRate": cache_hit_rate,
+            "hasCacheReporting": has_cache_reporting,
             "subagentCount": len(spawned_children) + len(external_workers),
             "filesTouched": len(files_list),
             "filesAddedLines": total_added_lines,
@@ -1769,7 +1943,17 @@ def _parse_session_full(conv_id: str, path: Path) -> dict[str, Any]:
         "files": files_list[:500],
         "commands": commands[-600:],
         "topTools": [{"name": k, "count": v} for k, v in tool_counter.most_common(25)],
-        "topSkills": [{"name": k, "count": v} for k, v in skill_counter.most_common(25)],
+        "topSkills": [
+            {
+                "name": k,
+                "count": v,
+                "lastStep": skill_meta.get(k, {}).get("lastStep", 0),
+                "lastTs": skill_meta.get(k, {}).get("lastTs", ""),
+                "browserId": skill_meta.get(k, {}).get("browserId", ""),
+                "tokens": skill_meta.get(k, {}).get("tokens", 0),
+            }
+            for k, v in skill_counter.most_common(25)
+        ],
         "topPrograms": [{"name": k, "count": v} for k, v in program_counter.most_common(20)],
         "dailyTokens": dict(daily_tokens),
         "dailyCalls": dict(daily_calls),
@@ -2251,6 +2435,7 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             "cacheRead": st["totalCacheRead"],
             "outputTokens": st["totalOutputTokens"],
             "cacheHitRate": st["cacheHitRate"],
+            "hasCacheReporting": bool(st.get("hasCacheReporting", st["totalCacheRead"] > 0)),
             "peakContext": st["peakContext"],
             "geminiQuotaPct": g_pct,
             "windowQuotaPct": win_pct,
@@ -2318,6 +2503,7 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             row["totalTokens"] = roll_total
             row["weightedTokens"] = roll_weighted
             row["cacheHitRate"] = round((roll_cache / roll_prompt) * 100.0, 1) if roll_prompt > 0 else 0.0
+            row["hasCacheReporting"] = roll_cache > 0
             row["geminiQuotaPct"] = roll_gpct
             row["windowQuotaPct"] = roll_wpct
             row["inCurrentWindow"] = row["inCurrentWindow"] or any(c["inCurrentWindow"] for c in ch_list)
@@ -2382,6 +2568,7 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
                 "totalTokens": p["totalTokens"],
                 "weightedTokens": p["weightedTokens"],
                 "cacheHitRate": round((p["cacheRead"] / prompt_sum_p) * 100.0, 1) if prompt_sum_p > 0 else 0.0,
+                "hasCacheReporting": p["cacheRead"] > 0,
                 "geminiQuotaPct": p["geminiQuotaPct"],
                 "peakContext": p["peakContext"],
                 "lastTs": p["lastTs"],

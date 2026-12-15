@@ -36,6 +36,19 @@ interface StepMilestone {
   count: number;
 }
 
+interface StepBriefInput {
+  tag: string;
+  label: string;
+  tokens: number;
+  id: string;
+  kind: string;
+}
+
+interface StepBriefCall {
+  name: string;
+  arg: string;
+}
+
 interface StepPoint {
   step: number;
   seq?: number;
@@ -46,8 +59,10 @@ interface StepPoint {
   inputTokens: number;
   cacheReadTokens: number;
   outputTokens: number;
-  cacheRate: number;
+  cacheRate: number | null;
+  cacheRateValid?: boolean;
   deltaTokens: number;
+  categoryDeltas?: Partial<Record<CompKey, number>>;
   durationSec?: number | null;
   throughputTps?: number | null;
   isModelSwitch: boolean;
@@ -60,10 +75,18 @@ interface StepPoint {
   removedTokens?: number;
   composition: Composition;
   brief: {
+    isTurnFirst?: boolean;
     user: string;
+    turnUser?: string;
     userId?: string;
     inSummary: string;
     inId?: string;
+    inputs?: StepBriefInput[];
+    inputsMore?: number;
+    thinking?: string;
+    responseText?: string;
+    calls?: StepBriefCall[];
+    callsMore?: number;
     response: string;
     responseId?: string;
   };
@@ -156,6 +179,7 @@ interface SessionDetail {
     totalOutputTokens: number;
     totalTokens: number;
     cacheHitRate: number;
+    hasCacheReporting?: boolean;
     subagentCount: number;
     filesTouched: number;
     filesAddedLines?: number;
@@ -177,7 +201,7 @@ interface SessionDetail {
   files: FileEntry[];
   commands: CommandEntry[];
   topTools: Array<{ name: string; count: number }>;
-  topSkills: Array<{ name: string; count: number }>;
+  topSkills: Array<{ name: string; count: number; lastStep?: number; lastTs?: string; browserId?: string; tokens?: number }>;
   topPrograms: Array<{ name: string; count: number }>;
 }
 
@@ -251,6 +275,7 @@ interface SessionTableRow {
   cacheRead: number;
   outputTokens: number;
   cacheHitRate: number;
+  hasCacheReporting?: boolean;
   peakContext: number;
   geminiQuotaPct: number;
   windowQuotaPct: number;
@@ -274,6 +299,7 @@ interface ProjectRow {
   totalTokens: number;
   weightedTokens: number;
   cacheHitRate: number;
+  hasCacheReporting?: boolean;
   geminiQuotaPct: number;
   peakContext: number;
   lastTs: string;
@@ -308,7 +334,7 @@ interface InsightsData {
   heatmap: Array<{ day: string; tokens: number; calls: number }>;
   composition: Partial<Composition>;
   topTools: Array<{ name: string; count: number }>;
-  topSkills: Array<{ name: string; count: number }>;
+  topSkills: Array<{ name: string; count: number; lastStep?: number; lastTs?: string; browserId?: string; tokens?: number }>;
   topPrograms: Array<{ name: string; count: number }>;
   projects?: ProjectRow[];
   sessions: SessionTableRow[];
@@ -387,7 +413,10 @@ const state = {
   browserSearch: '',
   expandedBrowserIds: new Set<string>(),
   loadingItemIds: new Set<string>(),
+  failedItemIds: new Map<string, string>(),
+  copyStatus: new Map<string, 'ok' | 'err'>(),
   highlightBrowserId: '',
+  openPickerId: '' as '' | 'session' | 'curve' | 'sort',
 
   eventFilter: 'all' as string,
 
@@ -431,7 +460,7 @@ const state = {
   toastTimer: 0,
 };
 
-const app = new App({ name: 'Context Insight', version: '1.2.0' }, {});
+const app = new App({ name: 'Context Insight', version: '1.3.0' }, {});
 
 function esc(v: unknown): string {
   return String(v ?? '')
@@ -562,7 +591,7 @@ function showToast(msg: string) {
   }, 2400);
 }
 
-function renderMiniCompBar(comp: Partial<Composition> | undefined, height = 8): string {
+function renderMiniCompBar(comp: Partial<Composition> | undefined, height = 8, clickable = false): string {
   const total = COMP_META.reduce((acc, m) => acc + Math.max(0, Number(comp?.[m.key] || 0)), 0);
   if (total <= 0) {
     return `<div class="comp-bar" style="height:${height}px"><div class="comp-empty"></div></div>`;
@@ -572,9 +601,77 @@ function renderMiniCompBar(comp: Partial<Composition> | undefined, height = 8): 
     if (v <= 0) return '';
     const pct = (v / total) * 100;
     const dim = state.focusedCompKey && state.focusedCompKey !== m.key ? 'opacity:0.25;' : '';
-    return `<div class="comp-seg" style="width:${pct.toFixed(2)}%;background:${m.color};${dim}" title="${esc(m.label)}: ${fmtTok(v)} (${pct.toFixed(1)}%)"></div>`;
+    const tip = `${m.label}: ${fmtTok(v)} (${pct.toFixed(1)}%)${clickable ? ' · 点击查看对应内容' : ''}`;
+    if (clickable) {
+      return `<button type="button" class="comp-seg comp-seg-btn" style="width:${pct.toFixed(2)}%;background:${m.color};${dim}" data-action="comp-bar-jump" data-val="${m.key}" title="${esc(tip)}" aria-label="${esc(tip)}"></button>`;
+    }
+    return `<div class="comp-seg" style="width:${pct.toFixed(2)}%;background:${m.color};${dim}" title="${esc(tip)}"></div>`;
   }).join('');
-  return `<div class="comp-bar" style="height:${height}px">${segs}</div>`;
+  return `<div class="comp-bar ${clickable ? 'comp-bar-interactive' : ''}" style="height:${height}px">${segs}</div>`;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightEscapedText(raw: string, query: string): { html: string; count: number } {
+  const escaped = esc(raw);
+  const q = query.trim();
+  if (!q) return { html: escaped, count: 0 };
+  const rx = new RegExp(escapeRegExp(esc(q)), 'gi');
+  let count = 0;
+  const html = escaped.replace(rx, (m) => {
+    count += 1;
+    return `<mark class="hl-mark">${m}</mark>`;
+  });
+  return { html, count };
+}
+
+function highlightRenderedHtml(renderedHtml: string, query: string): { html: string; count: number } {
+  const q = query.trim();
+  if (!q) return { html: renderedHtml, count: 0 };
+  const rx = new RegExp(escapeRegExp(esc(q)), 'gi');
+  let count = 0;
+  const html = renderedHtml
+    .split(/(<[^>]+>)/g)
+    .map((part) => {
+      if (part.startsWith('<') && part.endsWith('>')) return part;
+      return part.replace(rx, (m) => {
+        count += 1;
+        return `<mark class="hl-mark">${m}</mark>`;
+      });
+    })
+    .join('');
+  return { html, count };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to textarea fallback
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function formatCacheRateLabel(rate: number | null | undefined, valid?: boolean): string {
+  if (valid === false || rate === null || rate === undefined || !Number.isFinite(rate)) return '未上报';
+  return `${rate.toFixed(1)}%`;
 }
 
 async function openFileInPane(fileUri: string) {
@@ -596,6 +693,7 @@ async function fetchBrowserItemFull(itemId: string) {
   const s = state.session;
   if (!s || !itemId || state.loadingItemIds.has(itemId)) return;
   state.loadingItemIds.add(itemId);
+  state.failedItemIds.delete(itemId);
   render({ preserveScroll: true });
   try {
     const res = await app.callServerTool({
@@ -608,9 +706,15 @@ async function fetchBrowserItemFull(itemId: string) {
       if (idx >= 0) {
         state.session.browserItems[idx] = { ...data.item, bodyTrimmed: false };
       }
+      state.failedItemIds.delete(itemId);
+    } else {
+      const errMsg = String(data?.error || '未返回完整正文');
+      state.failedItemIds.set(itemId, errMsg);
     }
   } catch (err: any) {
-    showToast(`加载条目正文失败：${err?.message || err}`);
+    const errMsg = String(err?.message || err || '网络或工具调用失败');
+    state.failedItemIds.set(itemId, errMsg);
+    showToast(`加载条目正文失败：${errMsg}`);
   } finally {
     state.loadingItemIds.delete(itemId);
     render({ preserveScroll: true });
@@ -716,6 +820,34 @@ function collectFlags(p: StepPoint): Array<{ kind: string; icon: string; color: 
   return flags;
 }
 
+function getCurveValues(series: StepPoint[]): { vals: Array<number | null>; maxY: number; padR: number } {
+  if (state.trendCurve === 'none' || series.length === 0) {
+    return { vals: [], maxY: 1, padR: 16 };
+  }
+  const vals: Array<number | null> = series.map((p) => {
+    if (state.trendCurve === 'cache') {
+      return p.cacheRateValid !== false && typeof p.cacheRate === 'number' && p.promptTokens > 0 ? p.cacheRate : null;
+    }
+    if (state.trendCurve === 'duration') return typeof p.durationSec === 'number' ? p.durationSec : null;
+    return typeof p.throughputTps === 'number' ? p.throughputTps : null;
+  });
+  const numeric = vals.filter((v): v is number => v !== null && Number.isFinite(v));
+  if (numeric.length === 0) return { vals, maxY: 1, padR: 18 };
+  const maxY =
+    state.trendCurve === 'cache'
+      ? 100
+      : Math.max(state.trendCurve === 'duration' ? 2 : 50, ...numeric) * 1.08;
+  const fmtRight = (v: number, isTop: boolean) => {
+    if (state.trendCurve === 'cache') return `${Math.round(v)}%`;
+    if (state.trendCurve === 'duration') return `${v.toFixed(1)}s`;
+    return `${Math.round(v)}${isTop ? ' t/s' : ''}`;
+  };
+  const labels = [0, 0.5, 1].map((t) => fmtRight(maxY * t, t === 1));
+  const maxChars = Math.max(...labels.map((l) => l.length));
+  const padR = Math.max(36, Math.round(maxChars * 6.4 + 14));
+  return { vals, maxY, padR };
+}
+
 function renderOverlayCurve(
   series: StepPoint[],
   xAt: (i: number) => number,
@@ -725,30 +857,28 @@ function renderOverlayCurve(
   padR: number,
 ): string {
   if (state.trendCurve === 'none' || series.length === 0) return '';
-  const vals: Array<number | null> = series.map((p) => {
-    if (state.trendCurve === 'cache') return p.promptTokens > 0 ? p.cacheRate : null;
-    if (state.trendCurve === 'duration') return typeof p.durationSec === 'number' ? p.durationSec : null;
-    return typeof p.throughputTps === 'number' ? p.throughputTps : null;
-  });
+  const { vals, maxY } = getCurveValues(series);
   const numeric = vals.filter((v): v is number => v !== null && Number.isFinite(v));
   if (numeric.length === 0) return '';
 
-  const maxY =
-    state.trendCurve === 'cache'
-      ? 100
-      : Math.max(state.trendCurve === 'duration' ? 2 : 50, ...numeric) * 1.08;
   const color =
     state.trendCurve === 'cache' ? '#10b981' : state.trendCurve === 'duration' ? '#f97316' : '#06b6d4';
-  const unit = state.trendCurve === 'cache' ? '%' : state.trendCurve === 'duration' ? 's' : ' t/s';
 
-  const pts: string[] = [];
+  const segments: string[][] = [];
+  let curSeg: string[] = [];
   const dots: string[] = [];
   for (let i = 0; i < series.length; i++) {
     const v = vals[i];
-    if (v === null) continue;
+    if (v === null) {
+      if (curSeg.length > 0) {
+        segments.push(curSeg);
+        curSeg = [];
+      }
+      continue;
+    }
     const x = xAt(i);
     const y = padT + innerH * (1 - Math.min(1, Math.max(0, v / maxY)));
-    pts.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+    curSeg.push(`${x.toFixed(1)},${y.toFixed(1)}`);
     if (series.length <= 120) {
       const label = state.trendCurve === 'cache' ? `${v.toFixed(1)}%` : state.trendCurve === 'duration' ? `${v.toFixed(1)}s` : `${v.toFixed(0)} tok/s`;
       dots.push(
@@ -756,20 +886,29 @@ function renderOverlayCurve(
       );
     }
   }
+  if (curSeg.length > 0) segments.push(curSeg);
 
-  const axisX = chartW - padR + 5;
+  const axisX = chartW - padR + 6;
   const fmtRight = (v: number) =>
     state.trendCurve === 'cache' ? `${Math.round(v)}%` : state.trendCurve === 'duration' ? `${v.toFixed(1)}s` : `${Math.round(v)}`;
   const rightAxis = [0, 0.5, 1]
     .map((t) => {
       const y = padT + innerH * (1 - t);
-      return `<text x="${axisX}" y="${(y + 3).toFixed(1)}" text-anchor="start" class="axis-lbl" style="fill:${color}">${fmtRight(maxY * t)}${t === 1 && state.trendCurve === 'throughput' ? ' t/s' : ''}</text>`;
+      return `<text x="${axisX}" y="${(y + 3).toFixed(1)}" text-anchor="start" class="axis-lbl axis-nowrap" style="fill:${color}">${fmtRight(maxY * t)}${t === 1 && state.trendCurve === 'throughput' ? ' t/s' : ''}</text>`;
     })
+    .join('');
+
+  const polylines = segments
+    .filter((seg) => seg.length > 1)
+    .map(
+      (seg) =>
+        `<polyline points="${seg.join(' ')}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" opacity="0.92" pointer-events="none"/>`,
+    )
     .join('');
 
   return `
     ${rightAxis}
-    <polyline points="${pts.join(' ')}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round" opacity="0.92" pointer-events="none"/>
+    ${polylines}
     ${dots.join('')}
   `;
 }
@@ -779,7 +918,7 @@ function renderOverviewRibbon(s: SessionDetail, series: StepPoint[], activeIdx: 
   const baseW = 680;
   const zoom = Math.max(1, Math.min(20, state.overviewZoom));
   const padL = 46;
-  const padR = state.trendCurve === 'none' ? 16 : 46;
+  const padR = getCurveValues(series).padR;
   const padT = 36;
   const padB = 22;
   const plotW = Math.max(380, Math.round((baseW - padL - padR) * zoom));
@@ -847,7 +986,7 @@ function renderOverviewRibbon(s: SessionDetail, series: StepPoint[], activeIdx: 
           ? `<text x="${x.toFixed(1)}" y="${chartH - 5}" text-anchor="middle" class="axis-lbl">${state.trendGranularity === 'turn' ? `T${p.turn}` : `#${p.seq || i + 1}`}</text>`
           : '';
       return `
-        <rect x="${(x - colW / 2).toFixed(1)}" y="${padT}" width="${colW.toFixed(1)}" height="${innerH}" fill="transparent" class="bar-hit" data-action="pin-bar" data-idx="${i}"><title>${state.trendGranularity === 'turn' ? `Turn ${p.turn}` : `Step #${p.step}`} · Prompt ${fmtTok(p.promptTokens)} · Cache ${p.cacheRate}%</title></rect>
+        <rect x="${(x - colW / 2).toFixed(1)}" y="${padT}" width="${colW.toFixed(1)}" height="${innerH}" fill="transparent" class="bar-hit" data-action="pin-bar" data-idx="${i}" data-tip-step="${i}"/>
         ${selLine}${flagMarkup}${xLbl}
       `;
     })
@@ -857,7 +996,7 @@ function renderOverviewRibbon(s: SessionDetail, series: StepPoint[], activeIdx: 
 
   return `
     <div class="overview-hint">
-      <span>总览色带：滚轮横向缩放 · Shift+滚轮平移 · 点击色带高亮分类 · 点击旗标跳转步骤</span>
+      <span>总览色带：滚轮横向缩放 · Shift+滚轮平移 · 点击色带高亮分类 · 悬停查看步骤详情</span>
       ${zoom > 1.01 ? `<button class="chip active" data-action="reset-zoom">×${zoom.toFixed(1)} 恢复适应宽度</button>` : ''}
       ${state.focusedCompKey ? `<button class="chip" data-action="focus-comp" data-val="">清除高亮</button>` : ''}
     </div>
@@ -887,7 +1026,7 @@ function renderTrendChart(s: SessionDetail): string {
     const barW = Math.max(10, Math.min(24, Math.floor(660 / Math.max(count, 1)) - 3));
     const gap = 4;
     const padL = 46;
-    const padR = state.trendCurve === 'none' ? 16 : 46;
+    const padR = getCurveValues(series).padR;
     const padT = 42;
     const padB = 22;
     const chartW = Math.max(480, padL + padR + count * (barW + gap));
@@ -951,21 +1090,23 @@ function renderTrendChart(s: SessionDetail): string {
           const selRect = isSel
             ? `<rect x="${x - 1.5}" y="${padT}" width="${barW + 3}" height="${innerH}" fill="none" stroke="var(--color-ring-primary, #4f46e5)" stroke-width="1.6" rx="2"/>`
             : '';
+          const hoverOutline = `<rect class="bar-hover-ring" x="${x - 1.5}" y="${padT}" width="${barW + 3}" height="${innerH}" fill="none" rx="2"/>`;
           const xLbl =
             count <= 16 || i === 0 || i === count - 1 || i % Math.ceil(count / 12) === 0
               ? `<text x="${x + barW / 2}" y="${chartH - 5}" text-anchor="middle" class="axis-lbl">${state.trendGranularity === 'turn' ? `T${p.turn}` : `#${p.seq || i + 1}`}</text>`
               : '';
 
-          return `<g class="bar-hit" data-action="pin-bar" data-idx="${i}">
-            <title>${state.trendGranularity === 'turn' ? `Turn ${p.turn}` : `Step #${p.step}`} · Prompt ${fmtTok(p.promptTokens)} · Cache ${p.cacheRate}%${typeof p.durationSec === 'number' ? ` · ${p.durationSec.toFixed(1)}s` : ''}</title>
+          return `<g class="bar-hit" data-action="pin-bar" data-idx="${i}" data-tip-step="${i}">
             <rect x="${x - 1}" y="${padT}" width="${barW + 2}" height="${innerH}" fill="transparent"/>
-            ${rects}${selRect}${xLbl}
+            ${rects}${hoverOutline}${selRect}${xLbl}
           </g>${flagsMarkup}`;
         })
         .join('');
     } else {
+      const DELTA_POW = 0.55;
       const maxAbs = Math.max(1000, ...series.map((p) => Math.abs(p.deltaTokens || 0)));
       const midY = padT + innerH / 2;
+      const halfH = innerH / 2 - 4;
       axisSvg = `
         <line x1="${padL}" y1="${midY.toFixed(1)}" x2="${chartW - padR}" y2="${midY.toFixed(1)}" class="grid-line strong"/>
         <text x="${padL - 6}" y="${(padT + 4).toFixed(1)}" text-anchor="end" class="axis-lbl">+${fmtTok(maxAbs)}</text>
@@ -976,23 +1117,54 @@ function renderTrendChart(s: SessionDetail): string {
         .map((p, i) => {
           const x = padL + i * (barW + gap);
           const d = p.deltaTokens || 0;
-          const h = Math.max(2, (Math.abs(d) / maxAbs) * (innerH / 2 - 4));
-          const y = d >= 0 ? midY - h : midY;
-          const fill = d >= 0 ? '#0ea5e9' : '#10b981';
-          const flagsMarkup = renderFlagsForBar(p, i, x, Math.min(y, midY));
+          const norm = Math.min(1, Math.abs(d) / maxAbs);
+          const h = d === 0 ? 1.5 : Math.max(3, Math.pow(norm, DELTA_POW) * halfH);
+          let barShapes = '';
+          let topY = midY;
+
+          if (d > 0) {
+            const posCats = COMP_META.map((m) => ({
+              m,
+              v: Math.max(0, Number(p.categoryDeltas?.[m.key] || 0)),
+            })).filter((c) => c.v > 0);
+            const posSum = posCats.reduce((a, c) => a + c.v, 0);
+            if (posSum > 0) {
+              // Power-scale segment weights slightly too so small injections remain visible
+              const weights = posCats.map((c) => Math.pow(c.v / posSum, 0.72));
+              const wSum = weights.reduce((a, w) => a + w, 0) || 1;
+              let curY = midY;
+              barShapes = posCats
+                .map((c, ci) => {
+                  const segH = Math.max(1.2, (weights[ci] / wSum) * h);
+                  curY -= segH;
+                  const op = state.focusedCompKey && state.focusedCompKey !== c.m.key ? 0.2 : 1;
+                  return `<rect x="${x}" y="${curY.toFixed(1)}" width="${barW}" height="${segH.toFixed(1)}" fill="${c.m.color}" fill-opacity="${op}" rx="1"/>`;
+                })
+                .join('');
+              topY = curY;
+            } else {
+              topY = midY - h;
+              barShapes = `<rect x="${x}" y="${topY.toFixed(1)}" width="${barW}" height="${h.toFixed(1)}" fill="#0ea5e9" rx="2"/>`;
+            }
+          } else if (d < 0) {
+            barShapes = `<rect x="${x}" y="${midY.toFixed(1)}" width="${barW}" height="${h.toFixed(1)}" fill="#10b981" rx="2"/>`;
+          } else {
+            barShapes = `<rect x="${x}" y="${(midY - 1).toFixed(1)}" width="${barW}" height="2" fill="rgba(128,128,128,0.35)" rx="1"/>`;
+          }
+
+          const flagsMarkup = renderFlagsForBar(p, i, x, Math.min(topY, midY));
           const isSel = i === activeIdx;
           const selRect = isSel
             ? `<rect x="${x - 1.5}" y="${padT}" width="${barW + 3}" height="${innerH}" fill="none" stroke="var(--color-ring-primary, #4f46e5)" stroke-width="1.6" rx="2"/>`
             : '';
+          const hoverOutline = `<rect class="bar-hover-ring" x="${x - 1.5}" y="${padT}" width="${barW + 3}" height="${innerH}" fill="none" rx="2"/>`;
           const xLbl =
             count <= 16 || i === 0 || i === count - 1 || i % Math.ceil(count / 12) === 0
               ? `<text x="${x + barW / 2}" y="${chartH - 5}" text-anchor="middle" class="axis-lbl">${state.trendGranularity === 'turn' ? `T${p.turn}` : `#${p.seq || i + 1}`}</text>`
               : '';
-          return `<g class="bar-hit" data-action="pin-bar" data-idx="${i}">
-            <title>${state.trendGranularity === 'turn' ? `Turn ${p.turn}` : `Step #${p.step}`} · Delta ${d >= 0 ? '+' : ''}${fmtTok(d)}</title>
+          return `<g class="bar-hit" data-action="pin-bar" data-idx="${i}" data-tip-step="${i}">
             <rect x="${x - 1}" y="${padT}" width="${barW + 2}" height="${innerH}" fill="transparent"/>
-            <rect x="${x}" y="${y.toFixed(1)}" width="${barW}" height="${h.toFixed(1)}" fill="${fill}" rx="2"/>
-            ${selRect}${xLbl}
+            ${barShapes}${hoverOutline}${selRect}${xLbl}
           </g>${flagsMarkup}`;
         })
         .join('');
@@ -1000,6 +1172,7 @@ function renderTrendChart(s: SessionDetail): string {
 
     const curveSvg = renderOverlayCurve(series, xAt, padT, innerH, chartW, padR);
     chartHtml = `
+      ${isDelta ? '<div class="overview-hint"><span>Δ 增量视图：柱高与分段采用幂指数缩放以突出小额注入（悬停查看真实分类净增减）</span></div>' : ''}
       <div class="trend-scroll" id="trend-scroll-box">
         <svg class="trend-svg" viewBox="0 0 ${chartW} ${chartH}" width="${chartW}" height="${chartH}">
           ${axisSvg}
@@ -1026,73 +1199,226 @@ function renderTrendChart(s: SessionDetail): string {
     )
     .join('');
 
+  // Signed category deltas (both growth and shrink!)
+  const deltaEntries = COMP_META.map((m) => ({
+    m,
+    v: Number(active.categoryDeltas?.[m.key] || 0),
+  }))
+    .filter((x) => x.v !== 0)
+    .sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
+  const deltaChipsHtml =
+    deltaEntries.length > 0
+      ? `<div class="delta-cat-row">
+          <span class="brief-tag">Δ 分类</span>
+          <div class="delta-cat-list">
+            ${deltaEntries
+              .map(
+                ({ m, v }) =>
+                  `<span class="delta-pill ${v < 0 ? 'neg' : 'pos'}"><span class="dot" style="background:${m.color}"></span>${esc(m.label)} <strong>${v > 0 ? '+' : ''}${fmtTok(v)}</strong></span>`,
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+  const b = active.brief || ({} as StepPoint['brief']);
+  const showUserRow = Boolean(b.user);
+  const inputsList = b.inputs || [];
+  const inputsRowHtml =
+    inputsList.length > 0
+      ? `<div class="brief-row brief-row-wrap">
+          <span class="brief-tag">In</span>
+          <div class="brief-pills">
+            ${inputsList
+              .map((inp) => {
+                const isSkill = inp.kind === 'skills' || inp.tag === 'Skill';
+                return `<button type="button" class="brief-chip ${isSkill ? 'brief-chip-skill' : ''}" data-action="jump-browser" data-id="${esc(inp.id)}" title="点击在上下文浏览器定位该输入 (${fmtTok(inp.tokens)} tok)">
+                  <span class="brief-chip-tag">${esc(inp.tag)}</span>
+                  <span class="brief-chip-lbl">${esc(inp.label)}</span>
+                  <span class="brief-chip-tok">${fmtTok(inp.tokens)}</span>
+                </button>`;
+              })
+              .join('')}
+            ${(b.inputsMore || 0) > 0 ? `<span class="brief-more">+${b.inputsMore} 项</span>` : ''}
+          </div>
+        </div>`
+      : !showUserRow
+        ? `<div class="brief-row">
+            <span class="brief-tag">In</span>
+            <span class="brief-txt muted">${esc(b.inSummary || '延续上一步上下文')}</span>
+          </div>`
+        : '';
+
+  const thinkingRowHtml = b.thinking
+    ? `<div class="brief-row ${b.responseId ? 'brief-jump' : ''}" ${b.responseId ? `data-action="jump-browser" data-id="${esc(b.responseId)}" title="点击查看完整思考过程"` : ''}>
+        <span class="brief-tag tag-think">Think</span>
+        <span class="brief-txt">${esc(b.thinking)}</span>
+        ${b.responseId ? '<span class="brief-go">定位 →</span>' : ''}
+      </div>`
+    : '';
+
+  const respText = b.responseText ?? (!b.calls?.length && !b.thinking ? b.response : '');
+  const respRowHtml = respText
+    ? `<div class="brief-row ${b.responseId ? 'brief-jump' : ''}" ${b.responseId ? `data-action="jump-browser" data-id="${esc(b.responseId)}" title="点击查看完整模型回复"` : ''}>
+        <span class="brief-tag tag-resp">Resp</span>
+        <span class="brief-txt">${esc(respText)}</span>
+        ${b.responseId ? '<span class="brief-go">定位 →</span>' : ''}
+      </div>`
+    : '';
+
+  const callsList = b.calls || [];
+  const callsRowHtml =
+    callsList.length > 0
+      ? `<div class="brief-row brief-row-wrap ${b.responseId ? 'brief-jump' : ''}" ${b.responseId ? `data-action="jump-browser" data-id="${esc(b.responseId)}" title="点击查看本步工具调用详情"` : ''}>
+          <span class="brief-tag tag-call">Calls</span>
+          <div class="brief-pills">
+            ${callsList
+              .map(
+                (c) =>
+                  `<span class="call-pill"><strong>${esc(c.name)}</strong>${c.arg ? `<span class="call-sep">›</span><span class="call-arg">${esc(c.arg)}</span>` : ''}</span>`,
+              )
+              .join('')}
+            ${(b.callsMore || 0) > 0 ? `<span class="brief-more">+${b.callsMore}</span>` : ''}
+          </div>
+          ${b.responseId ? '<span class="brief-go">定位 →</span>' : ''}
+        </div>`
+      : '';
+
+  const cacheText = formatCacheRateLabel(active.cacheRate, active.cacheRateValid);
+
   return `
     ${chartHtml}
     <div class="step-brief">
       <div class="brief-head">
         <span class="brief-title-wrap">
-          <strong>${state.trendGranularity === 'turn' ? `Turn ${active.turn}` : `Step #${active.step} (第 ${active.seq || activeIdx + 1} 次调用)`}</strong>
+          <strong>${state.trendGranularity === 'turn' ? `第 ${active.turn} 轮` : `第 ${active.turn} 轮 · 第 ${active.seq || activeIdx + 1} 步 (Step #${active.step})`}</strong>
           <code>${esc(active.model)}</code>
           ${durChip}${tpsChip}
           ${state.pinnedIndex >= 0 ? '<button class="btn btn-xs btn-ghost" data-action="unpin-bar">取消固定</button>' : ''}
         </span>
         <span class="brief-metrics">
           Prompt <strong>${active.promptTokens.toLocaleString()}</strong> ·
-          Cache <strong>${active.cacheReadTokens.toLocaleString()}</strong> (${active.cacheRate}%) ·
+          Cache <strong>${active.cacheReadTokens.toLocaleString()}</strong> (${cacheText}) ·
           Output <strong>${active.outputTokens.toLocaleString()}</strong> ·
           Delta <strong class="${active.deltaTokens < 0 ? 'txt-ok' : ''}">${active.deltaTokens >= 0 ? '+' : ''}${fmtTok(active.deltaTokens)}</strong>
         </span>
       </div>
       ${flagChips ? `<div class="flag-row">${flagChips}</div>` : ''}
-      <div class="brief-row ${active.brief?.userId ? 'brief-jump' : ''}" ${active.brief?.userId ? `data-action="jump-browser" data-id="${esc(active.brief.userId)}" title="点击在上下文浏览器定位该消息"` : ''}>
-        <span class="brief-tag">User</span>
-        <span class="brief-txt">${esc(active.brief?.user || '—')}</span>
-        ${active.brief?.userId ? '<span class="brief-go">定位 →</span>' : ''}
-      </div>
-      <div class="brief-row ${active.brief?.inId ? 'brief-jump' : ''}" ${active.brief?.inId ? `data-action="jump-browser" data-id="${esc(active.brief.inId)}" title="点击在上下文浏览器定位新加入内容"` : ''}>
-        <span class="brief-tag">In</span>
-        <span class="brief-txt">${esc(active.brief?.inSummary || '—')}</span>
-        ${active.brief?.inId ? '<span class="brief-go">定位 →</span>' : ''}
-      </div>
-      <div class="brief-row ${active.brief?.responseId ? 'brief-jump' : ''}" ${active.brief?.responseId ? `data-action="jump-browser" data-id="${esc(active.brief.responseId)}" title="点击在上下文浏览器定位模型回复"` : ''}>
-        <span class="brief-tag">Resp</span>
-        <span class="brief-txt">${esc(active.brief?.response || '—')}</span>
-        ${active.brief?.responseId ? '<span class="brief-go">定位 →</span>' : ''}
-      </div>
+      ${deltaChipsHtml}
+      ${
+        showUserRow
+          ? `<div class="brief-row ${b.userId ? 'brief-jump' : ''}" ${b.userId ? `data-action="jump-browser" data-id="${esc(b.userId)}" title="点击在上下文浏览器定位该消息"` : ''}>
+              <span class="brief-tag tag-user">User</span>
+              <span class="brief-txt">${esc(b.user)}</span>
+              ${b.userId ? '<span class="brief-go">定位 →</span>' : ''}
+            </div>`
+          : ''
+      }
+      ${inputsRowHtml}
+      ${thinkingRowHtml}
+      ${respRowHtml}
+      ${callsRowHtml}
     </div>
   `;
 }
 
+function getBrowserItemCopyText(it: BrowserItem): string {
+  const parts: string[] = [];
+  if (it.thinking) parts.push(`## Thinking\n${it.thinking}`);
+  if (it.toolCalls && it.toolCalls.length > 0) {
+    parts.push(
+      `## Tool Calls\n${it.toolCalls.map((tc) => `${tc.name}: ${tc.argsPreview}`).join('\n')}`,
+    );
+  }
+  if (it.argsPreview) parts.push(`## Args\n${it.argsPreview}`);
+  const mainBody = it.answer || it.content || it.preview || '';
+  if (mainBody) parts.push(mainBody);
+  return parts.join('\n\n');
+}
+
 function renderBrowserBody(it: BrowserItem): string {
   if (state.loadingItemIds.has(it.id)) {
-    return '<div class="empty-inline">正在按需加载完整内容…</div>';
+    return '<div class="body-state-box">⏳ 正在按需加载完整内容…</div>';
   }
-  const renderText = (txt: string) =>
-    state.browserBodyMode === 'md' ? renderSimpleMarkdown(txt) : `<pre class="code-pre">${esc(txt)}</pre>`;
+  const loadErr = state.failedItemIds.get(it.id);
+  const q = state.browserSearch.trim();
+  let totalHits = 0;
+
+  const renderText = (txt: string) => {
+    if (state.browserBodyMode === 'md') {
+      const md = renderSimpleMarkdown(txt);
+      const hi = highlightRenderedHtml(md, q);
+      totalHits += hi.count;
+      return hi.html;
+    }
+    const hi = highlightEscapedText(txt, q);
+    totalHits += hi.count;
+    return `<pre class="code-pre">${hi.html}</pre>`;
+  };
+
+  const thinkingHtml = it.thinking ? `<div class="sub-lbl">思考 (Thinking)</div>${renderText(it.thinking)}` : '';
+  const callsHtml =
+    it.toolCalls && it.toolCalls.length > 0
+      ? `<div class="sub-lbl">工具调用 (${it.toolCalls.length})</div>
+         ${it.toolCalls
+           .map((tc) => {
+             const hi = highlightEscapedText(tc.argsPreview, q);
+             totalHits += hi.count;
+             return `<div class="tc-box"><strong>${esc(tc.name)}</strong><pre class="code-pre">${hi.html}</pre></div>`;
+           })
+           .join('')}`
+      : '';
+  const argsHtml = it.argsPreview
+    ? (() => {
+        const hi = highlightEscapedText(it.argsPreview, q);
+        totalHits += hi.count;
+        return `<div class="sub-lbl">调用参数</div><pre class="code-pre">${hi.html}</pre>`;
+      })()
+    : '';
   const mainBody = it.answer || it.content || '';
+  const mainHtml = mainBody
+    ? `<div class="sub-lbl">正文内容</div>${renderText(mainBody)}`
+    : it.preview
+      ? `<div class="sub-lbl">摘要</div>${renderText(it.preview)}`
+      : '<div class="body-state-box muted">该条目无正文内容。</div>';
+
   const lineCount = mainBody ? mainBody.split('\n').length : 0;
+  const cpState = state.copyStatus.get(it.id);
+  const cpLabel = cpState === 'ok' ? '✓ 已复制' : cpState === 'err' ? '✕ 复制失败' : '📋 复制';
+  const cpClass = cpState === 'ok' ? 'chip-ok' : cpState === 'err' ? 'chip-err' : '';
 
   return `
+    ${
+      loadErr
+        ? `<div class="body-state-box error">
+            <span>⚠ 加载完整正文失败：${esc(loadErr)}</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-action="retry-browser-item" data-id="${esc(it.id)}">重试加载</button>
+          </div>`
+        : it.bodyTrimmed
+          ? `<div class="body-state-box">
+              <span>当前显示摘要（长会话已折叠旧正文）</span>
+              <button type="button" class="btn btn-xs btn-secondary" data-action="retry-browser-item" data-id="${esc(it.id)}">加载完整内容</button>
+            </div>`
+          : ''
+    }
     <div class="body-tools">
-      <span class="body-meta">${lineCount > 0 ? `${lineCount} 行` : '摘要视图'} · Step #${it.step} · ${fmtTimeShort(it.ts)}</span>
+      <span class="body-meta">
+        ${lineCount > 0 ? `${lineCount} 行` : '摘要视图'} · Step #${it.step} · ${fmtTimeShort(it.ts)}
+        ${q && totalHits > 0 ? `<span class="hit-badge" aria-live="polite">命中 ${totalHits} 处</span>` : ''}
+      </span>
       <div class="seg-group">
-        <button class="chip ${state.browserBodyMode === 'raw' ? 'active' : ''}" data-action="body-mode" data-val="raw">Raw</button>
-        <button class="chip ${state.browserBodyMode === 'md' ? 'active' : ''}" data-action="body-mode" data-val="md">Markdown</button>
+        <button type="button" class="chip ${cpClass}" data-action="copy-browser-item" data-id="${esc(it.id)}" title="复制当前条目完整文本">${cpLabel}</button>
+        <span class="sep"></span>
+        <div class="seg-group" role="group" aria-label="内容格式">
+          <button type="button" class="chip ${state.browserBodyMode === 'raw' ? 'active' : ''}" data-action="body-mode" data-val="raw">Raw</button>
+          <button type="button" class="chip ${state.browserBodyMode === 'md' ? 'active' : ''}" data-action="body-mode" data-val="md">Markdown</button>
+        </div>
       </div>
     </div>
-    ${it.thinking ? `<div class="sub-lbl">思考 (Thinking)</div>${renderText(it.thinking)}` : ''}
-    ${
-      it.toolCalls && it.toolCalls.length > 0
-        ? `<div class="sub-lbl">工具调用 (${it.toolCalls.length})</div>
-           ${it.toolCalls.map((tc) => `<div class="tc-box"><strong>${esc(tc.name)}</strong><pre class="code-pre">${esc(tc.argsPreview)}</pre></div>`).join('')}`
-        : ''
-    }
-    ${it.argsPreview ? `<div class="sub-lbl">调用参数</div><pre class="code-pre">${esc(it.argsPreview)}</pre>` : ''}
-    ${
-      mainBody
-        ? `<div class="sub-lbl">正文内容</div>${renderText(mainBody)}`
-        : `<div class="sub-lbl">摘要</div><pre class="code-pre">${esc(it.preview)}</pre>`
-    }
+    ${thinkingHtml}
+    ${callsHtml}
+    ${argsHtml}
+    ${mainHtml}
   `;
 }
 
@@ -1361,7 +1687,7 @@ function renderContextSubPanel(s: SessionDetail): string {
       if (!(it.kinds || []).includes(state.assistantKind)) return false;
     }
     if (q) {
-      const hay = `${it.title} ${it.preview} ${it.toolName || ''} ${it.model || ''}`.toLowerCase();
+      const hay = `${it.title} ${it.preview} ${it.toolName || ''} ${it.model || ''} ${it.content || ''} ${it.thinking || ''} ${it.answer || ''} ${it.argsPreview || ''}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1502,6 +1828,25 @@ function renderContextSubPanel(s: SessionDetail): string {
   `;
 }
 
+const CURVE_OPTIONS: Array<{ val: CurveMetric; label: string; short: string }> = [
+  { val: 'none', label: '( 空 )', short: '曲线：( 空 )' },
+  { val: 'cache', label: '缓存命中率 (%)', short: '曲线：缓存 %' },
+  { val: 'duration', label: '步骤耗时 (s)', short: '曲线：耗时 s' },
+  { val: 'throughput', label: '输出速度 (tok/s)', short: '曲线：输出速度' },
+];
+
+const SORT_OPTIONS: Array<{ val: typeof state.insightsSort; label: string }> = [
+  { val: 'tokens', label: '排序：总 Tokens' },
+  { val: 'weighted', label: '排序：加权等效' },
+  { val: 'uncached', label: '排序：未缓存输入' },
+  { val: 'output', label: '排序：输出 Tokens' },
+  { val: 'calls', label: '排序：调用次数' },
+  { val: 'low_cache', label: '排序：低缓存命中优先' },
+  { val: 'quota', label: '排序：Gemini 额度消耗' },
+  { val: 'recent', label: '排序：最近活跃' },
+  { val: 'peak', label: '排序：窗口峰值' },
+];
+
 function renderContextView(): string {
   const s = state.session;
   if (!s) {
@@ -1512,6 +1857,9 @@ function renderContextView(): string {
   const displayComp = state.pinnedIndex >= 0 && activeStep ? activeStep.composition : s.currentComposition;
   const compTotal = COMP_META.reduce((a, m) => a + Math.max(0, displayComp?.[m.key] || 0), 0) || 1;
   const fleetCount = state.fleet?.memberCount || 1;
+  const subagentCnt = Math.max(0, fleetCount - 1);
+  const cacheReported = st.hasCacheReporting !== false && (st.totalCacheRead > 0 || st.hasCacheReporting === true);
+  const curveOpt = CURVE_OPTIONS.find((o) => o.val === state.trendCurve) || CURVE_OPTIONS[0];
 
   return `
     <div class="view-scroll" id="main-scroll">
@@ -1523,8 +1871,8 @@ function renderContextView(): string {
         </div>
         <div class="kpi-card">
           <div class="kpi-lbl">提示词缓存命中率</div>
-          <div class="kpi-val txt-ok">${st.cacheHitRate}%</div>
-          <div class="kpi-sub">缓存 ${fmtTok(st.totalCacheRead)} · 新输入 ${fmtTok(st.totalInputBilled)}</div>
+          <div class="kpi-val ${cacheReported ? (st.cacheHitRate < 80 ? 'txt-warn' : 'txt-ok') : ''}">${cacheReported ? `${st.cacheHitRate}%` : '—'}</div>
+          <div class="kpi-sub">${cacheReported ? `缓存 ${fmtTok(st.totalCacheRead)} · 新输入 ${fmtTok(st.totalInputBilled)}` : `模型未上报缓存读取 · 输入 ${fmtTok(st.totalInputBilled)}`}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-lbl">累计消耗 Token</div>
@@ -1542,11 +1890,11 @@ function renderContextView(): string {
         <div class="card-head">
           <div>
             <h2>🧱 ${state.pinnedIndex >= 0 && activeStep ? `Step #${activeStep.step} 上下文组成` : '当前上下文组成'}</h2>
-            <span class="card-sub">锚定服务商实际 Prompt 窗口（<code>${esc(s.model)}</code>）· 点击分类图例可在时间线高亮</span>
+            <span class="card-sub">锚定服务商实际 Prompt 窗口（<code>${esc(s.model)}</code>）· 点击色条直达浏览器分类，点击图例高亮时间线</span>
           </div>
           <button class="btn btn-xs btn-ghost" data-action="open-file" data-uri="${esc(s.transcriptUri)}">打开 transcript.jsonl</button>
         </div>
-        ${renderMiniCompBar(displayComp, 16)}
+        ${renderMiniCompBar(displayComp, 16, true)}
         <div class="comp-legend">
           ${COMP_META.map((m) => {
             const v = Math.max(0, displayComp?.[m.key] || 0);
@@ -1560,13 +1908,35 @@ function renderContextView(): string {
             </button>`;
           }).join('')}
         </div>
+        <div class="stat-preview-strip" aria-label="会话活动统计与悬停预览">
+          <button type="button" class="stat-pill" data-action="stat-jump" data-val="tools" data-stat-tip="tools">
+            <span class="stat-ico">🔧</span> 工具 <strong>${st.toolCalls}</strong>
+          </button>
+          <span class="stat-sep">·</span>
+          <button type="button" class="stat-pill" data-action="stat-jump" data-val="commands" data-stat-tip="commands">
+            <span class="stat-ico">🖥️</span> 命令 <strong>${st.commandsRun}</strong>
+          </button>
+          <span class="stat-sep">·</span>
+          <button type="button" class="stat-pill" data-action="stat-jump" data-val="skills" data-stat-tip="skills">
+            <span class="stat-ico stat-ico-skill">🧩</span> 技能 <strong>${s.topSkills.length}</strong>
+          </button>
+          <span class="stat-sep">·</span>
+          <button type="button" class="stat-pill" data-action="stat-jump" data-val="files">
+            <span class="stat-ico">📁</span> 文件 <strong>${st.filesTouched}</strong>
+          </button>
+          <span class="stat-sep">·</span>
+          <button type="button" class="stat-pill" data-action="stat-jump" data-val="subagents" data-stat-tip="subagents">
+            <span class="stat-ico">🤖</span> 子 Agent <strong>${subagentCnt}</strong>
+          </button>
+          <span class="stat-hint ml-auto">悬停预览 Top 5 · 点击直达</span>
+        </div>
       </section>
 
       <section class="panel-card">
         <div class="card-head">
           <div>
             <h2>📈 上下文时间线（Context Timeline）</h2>
-            <span class="card-sub">点击柱子或顶栏旗标固定步骤 · 联动下方浏览器（✂压缩 ⇄切模 🧩技能 🤖子Agent ✅任务 ❓提问 ⏱最慢 📈暴涨）</span>
+            <span class="card-sub">悬停柱子查看详细步骤卡 · 点击固定步骤并联动下方浏览器（✂压缩 ⇄切模 🧩技能 🤖子Agent ✅任务 ❓提问 ⏱最慢 📈暴涨）</span>
           </div>
           <div class="seg-group">
             <button class="chip ${state.trendGranularity === 'step' ? 'active' : ''}" data-action="trend-gran" data-val="step">Step</button>
@@ -1576,12 +1946,10 @@ function renderContextView(): string {
             <button class="chip ${!state.trendOverview && state.trendMode === 'delta' ? 'active' : ''}" data-action="trend-mode" data-val="delta">Delta ±</button>
             <button class="chip ${state.trendOverview ? 'active' : ''}" data-action="toggle-overview">总览</button>
             <span class="sep"></span>
-            <select id="curve-select" class="select-xs" title="叠加右轴指标曲线">
-              <option value="none" ${state.trendCurve === 'none' ? 'selected' : ''}>曲线：关闭</option>
-              <option value="cache" ${state.trendCurve === 'cache' ? 'selected' : ''}>曲线：缓存 %</option>
-              <option value="duration" ${state.trendCurve === 'duration' ? 'selected' : ''}>曲线：耗时 s</option>
-              <option value="throughput" ${state.trendCurve === 'throughput' ? 'selected' : ''}>曲线：吞吐 tok/s</option>
-            </select>
+            <button type="button" class="picker-btn picker-xs ${state.openPickerId === 'curve' ? 'open' : ''}" data-action="open-picker" data-picker="curve" aria-haspopup="listbox" aria-expanded="${state.openPickerId === 'curve'}" title="切换右轴叠加指标曲线">
+              <span class="picker-lbl">${esc(curveOpt.short)}</span>
+              <span class="picker-caret">▾</span>
+            </button>
           </div>
         </div>
         ${renderTrendChart(s)}
@@ -1596,6 +1964,73 @@ function renderContextView(): string {
         </div>
         ${renderContextSubPanel(s)}
       </section>
+    </div>
+  `;
+}
+
+function renderFleetPulseLanes(f: FleetData): string {
+  if (f.members.length < 2 || f.timeline.length === 0) return '';
+  const times = f.timeline.map((ev) => Date.parse(ev.ts || '')).filter((t) => Number.isFinite(t));
+  const minT = times.length > 0 ? Math.min(...times) : 0;
+  const maxT = times.length > 0 ? Math.max(...times) : 1;
+  const spanT = Math.max(1000, maxT - minT);
+
+  const kindColors: Record<string, string> = {
+    spawn: '#4f46e5',
+    send_message: '#0ea5e9',
+    reply: '#10b981',
+    host_facts: '#8b5cf6',
+  };
+
+  const rows = f.members
+    .map((m) => {
+      const isSel = state.selectedMemberId === m.conversationId;
+      const laneEvs = f.timeline.filter((ev) => ev.from === m.conversationId || ev.to === m.conversationId);
+      const dots = laneEvs
+        .map((ev, idx) => {
+          const parsed = Date.parse(ev.ts || '');
+          const pos = Number.isFinite(parsed)
+            ? ((parsed - minT) / spanT) * 92 + 4
+            : ((idx + 1) / (laneEvs.length + 1)) * 92 + 4;
+          const col = kindColors[ev.kind] || '#64748b';
+          const dir = ev.from === m.conversationId ? '发出' : '收到';
+          return `<button type="button" class="pulse-dot" style="left:${pos.toFixed(2)}%;background:${col}" data-action="jump-fleet-ev" data-id="${esc(ev.id)}" data-stop="1" title="${esc(`${dir} · ${ev.fromLabel} → ${ev.toLabel} · ${ev.summary}`)}"></button>`;
+        })
+        .join('');
+      const jumpBtn = m.isCurrent
+        ? `<button type="button" class="lane-jump" data-action="switch-tab" data-tab="context" data-stop="1" title="返回当前 Agent 的上下文视图">↗</button>`
+        : !m.isExternal
+          ? `<button type="button" class="lane-jump" data-action="open-session" data-id="${esc(m.conversationId)}" data-stop="1" title="切换到该 Agent 上下文">↗</button>`
+          : m.reportUri
+            ? `<button type="button" class="lane-jump" data-action="open-file" data-uri="${esc(m.reportUri)}" data-stop="1" title="打开回执报告">↗</button>`
+            : '';
+      return `
+        <div class="pulse-lane ${isSel ? 'selected' : ''} ${m.isCurrent ? 'current' : ''}" data-action="select-member" data-id="${esc(m.conversationId)}" title="点击泳道筛选/取消筛选 ${esc(m.role)}">
+          <div class="pulse-lbl">
+            <span class="pulse-role">${m.isRoot ? '👑 ' : ''}${esc(m.role)}</span>
+            ${m.isCurrent ? '<span class="cur-dot" title="当前会话"></span>' : ''}
+            ${jumpBtn}
+          </div>
+          <div class="pulse-track">
+            <div class="pulse-rail"></div>
+            ${dots}
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  return `
+    <div class="pulse-box">
+      <div class="pulse-head">
+        <span>⚡ 编队脉冲泳道（点击泳道空白处切换筛选成员 · 点击脉冲点定位事件）</span>
+        <span class="pulse-legend">
+          <i><b style="background:#4f46e5"></b>派生</i>
+          <i><b style="background:#0ea5e9"></b>指令</i>
+          <i><b style="background:#10b981"></b>回报</i>
+          <i><b style="background:#8b5cf6"></b>校验</i>
+        </span>
+      </div>
+      <div class="pulse-lanes">${rows}</div>
     </div>
   `;
 }
@@ -1645,7 +2080,7 @@ function renderFleetView(): string {
         <div class="card-head">
           <div>
             <h2>🕸 Agent 网络（家族全景）</h2>
-            <span class="card-sub">点击卡片筛选下方协作时间线，或直接切换分析该成员的上下文</span>
+            <span class="card-sub">点击卡片整面切换筛选下方协作时间线 · 右侧按钮直达该成员上下文</span>
           </div>
           ${
             state.selectedMemberId
@@ -1654,12 +2089,17 @@ function renderFleetView(): string {
           }
         </div>
         <div class="fleet-tree">
-          <div class="member-card root ${state.selectedMemberId === rootMember.conversationId ? 'selected' : ''}" data-action="select-member" data-id="${esc(rootMember.conversationId)}">
+          <div class="member-card root ${rootMember.isCurrent ? 'is-current' : ''} ${state.selectedMemberId === rootMember.conversationId ? 'selected' : ''}" data-action="select-member" data-id="${esc(rootMember.conversationId)}">
             <div class="member-top">
               <span class="badge badge-global">主 Agent</span>
+              ${rootMember.isCurrent ? '<span class="badge badge-current">当前查看</span>' : ''}
               <strong>${esc(rootMember.title)}</strong>
               <span class="badge badge-muted">${esc(rootMember.model)}</span>
-              <button class="btn btn-xs btn-secondary ml-auto" data-action="open-session" data-id="${esc(rootMember.conversationId)}" data-stop="1">查看上下文 →</button>
+              ${
+                rootMember.isCurrent
+                  ? `<button class="btn btn-xs btn-secondary ml-auto" data-action="switch-tab" data-tab="context" data-stop="1">返回上下文 →</button>`
+                  : `<button class="btn btn-xs btn-secondary ml-auto" data-action="open-session" data-id="${esc(rootMember.conversationId)}" data-stop="1">查看上下文 →</button>`
+              }
             </div>
             <div class="member-metrics">
               <span>上下文 <strong>${fmtTok(rootMember.currentContext)}</strong> (${rootMember.occupancyPct}%)</span>
@@ -1683,15 +2123,18 @@ function renderFleetView(): string {
                             : m.status === 'running'
                               ? '<span class="badge badge-cmd-bg">执行中</span>'
                               : '';
-                      const actionBtn = m.isExternal
-                        ? m.reportUri
-                          ? `<button class="btn btn-xs btn-ghost ml-auto" data-action="open-file" data-uri="${esc(m.reportUri)}" data-stop="1">查看回执/报告 →</button>`
-                          : ''
-                        : `<button class="btn btn-xs btn-ghost ml-auto" data-action="open-session" data-id="${esc(m.conversationId)}" data-stop="1">查看上下文 →</button>`;
+                      const actionBtn = m.isCurrent
+                        ? `<button class="btn btn-xs btn-secondary ml-auto" data-action="switch-tab" data-tab="context" data-stop="1">返回上下文 →</button>`
+                        : m.isExternal
+                          ? m.reportUri
+                            ? `<button class="btn btn-xs btn-ghost ml-auto" data-action="open-file" data-uri="${esc(m.reportUri)}" data-stop="1">查看回执/报告 →</button>`
+                            : ''
+                          : `<button class="btn btn-xs btn-ghost ml-auto" data-action="open-session" data-id="${esc(m.conversationId)}" data-stop="1">查看上下文 →</button>`;
                       return `
-                      <div class="member-card child ${state.selectedMemberId === m.conversationId ? 'selected' : ''}" data-action="select-member" data-id="${esc(m.conversationId)}">
+                      <div class="member-card child ${m.isCurrent ? 'is-current' : ''} ${state.selectedMemberId === m.conversationId ? 'selected' : ''}" data-action="select-member" data-id="${esc(m.conversationId)}">
                         <div class="member-top">
                           <span class="badge badge-subagent">${esc(m.subagentType)}</span>
+                          ${m.isCurrent ? '<span class="badge badge-current">当前查看</span>' : ''}
                           <strong>${esc(m.role)}</strong>
                           ${stBadge}
                           <span class="badge badge-muted">${esc(m.model)}</span>
@@ -1720,6 +2163,7 @@ function renderFleetView(): string {
             <span class="card-sub">点击任意记录展开完整派发 Prompt 或子 Agent 回报正文</span>
           </div>
         </div>
+        ${renderFleetPulseLanes(f)}
         <div class="sub-toolbar">
           <input id="fleet-search" class="input sm" type="search" placeholder="搜索成员名或消息内容…" value="${esc(state.fleetSearch)}" />
           ${(() => {
@@ -1747,7 +2191,7 @@ function renderFleetView(): string {
                   .map((ev) => {
                     const open = state.expandedFleetEventIds.has(ev.id);
                     return `
-                    <div class="expand-item">
+                    <div class="expand-item" id="fe-${esc(ev.id)}">
                       <div class="row-item clickable" data-action="toggle-fleet-ev" data-id="${esc(ev.id)}">
                         <span class="badge badge-fe-${esc(ev.kind)}">${esc(ev.kind)}</span>
                         <span class="fe-route"><strong>${esc(ev.fromLabel)}</strong> → <strong>${esc(ev.toLabel)}</strong></span>
@@ -1786,7 +2230,8 @@ function renderMetricDisplay(row: {
 function renderSessionTableRow(r: SessionTableRow, isChild = false, hostToday?: string): string {
   const hasChildren = !isChild && (r.childCount || 0) > 0;
   const expanded = hasChildren && state.expandedParentIds.has(r.conversationId);
-  const lowCache = r.cacheHitRate < 80;
+  const cacheReported = r.hasCacheReporting !== false && (r.cacheRead > 0 || r.hasCacheReporting === true);
+  const lowCache = cacheReported && r.cacheHitRate < 80;
   const metric = renderMetricDisplay(r);
   const gPct = Number(r.geminiQuotaPct || 0);
   const gBarW = Math.min(100, Math.max(gPct > 0 ? 4 : 0, gPct));
@@ -1825,7 +2270,7 @@ function renderSessionTableRow(r: SessionTableRow, isChild = false, hostToday?: 
         </div>
         ${renderTokenMixBar(r.inputBilled, r.cacheRead, r.outputTokens)}
       </td>
-      <td class="col-num ${lowCache ? 'txt-warn' : ''}">${r.cacheHitRate.toFixed(1)}%</td>
+      <td class="col-num ${lowCache ? 'txt-warn' : ''}" title="${cacheReported ? '' : '该会话模型未上报缓存读取'}">${cacheReported ? `${r.cacheHitRate.toFixed(1)}%` : '—'}</td>
       <td class="col-quota" title="${esc(quotaTip)}">
         <div class="quota-top">
           ${r.inCurrentWindow ? '<span class="win-dot" title="当前 5h 额度窗口内活跃"></span>' : ''}
@@ -1903,7 +2348,8 @@ function renderInsightsView(): string {
   const sessList = [...ins.sessions]
     .filter((s) => {
       if (state.insightsProject !== 'all' && s.projectKey !== state.insightsProject) return false;
-      if (state.onlyLowCache && s.cacheHitRate >= 80) return false;
+      const reported = s.hasCacheReporting !== false && (s.cacheRead > 0 || s.hasCacheReporting === true);
+      if (state.onlyLowCache && (!reported || s.cacheHitRate >= 80)) return false;
       if (q) {
         const hay = `${s.title} ${s.project} ${s.shortId} ${s.conversationId} ${s.model} ${s.scene}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1914,13 +2360,18 @@ function renderInsightsView(): string {
 
   const projList = [...projects]
     .filter((p) => {
-      if (state.onlyLowCache && p.cacheHitRate >= 80) return false;
+      const reported = p.hasCacheReporting !== false && (p.cacheRead > 0 || p.hasCacheReporting === true);
+      if (state.onlyLowCache && (!reported || p.cacheHitRate >= 80)) return false;
       if (q && !`${p.project} ${p.dominantModel}`.toLowerCase().includes(q)) return false;
       return true;
     })
     .sort(sortCmp);
 
-  const lowCacheCount = ins.sessions.filter((s) => s.cacheHitRate < 80).length;
+  const lowCacheCount = ins.sessions.filter((s) => {
+    const reported = s.hasCacheReporting !== false && (s.cacheRead > 0 || s.hasCacheReporting === true);
+    return reported && s.cacheHitRate < 80;
+  }).length;
+  const sortOpt = SORT_OPTIONS.find((o) => o.val === state.insightsSort) || SORT_OPTIONS[0];
   const resetHint = quota?.resetTime ? fmtResetCountdown(quota.resetTime) : '';
   const totalRangeQuota = ins.sessions.reduce((acc, s) => acc + (s.geminiQuotaPct || 0), 0);
 
@@ -2006,17 +2457,10 @@ function renderInsightsView(): string {
             <span class="st-search-ico">🔍</span>
             <input id="ins-search" class="st-search" type="search" placeholder="搜索会话标题、项目名或 ID..." value="${esc(state.insightsSearch)}" />
           </div>
-          <select id="ins-sort-select" class="st-select" title="切换排序维度">
-            <option value="tokens" ${state.insightsSort === 'tokens' ? 'selected' : ''}>排序：总 Tokens</option>
-            <option value="weighted" ${state.insightsSort === 'weighted' ? 'selected' : ''}>排序：加权等效</option>
-            <option value="uncached" ${state.insightsSort === 'uncached' ? 'selected' : ''}>排序：未缓存输入</option>
-            <option value="output" ${state.insightsSort === 'output' ? 'selected' : ''}>排序：输出 Tokens</option>
-            <option value="calls" ${state.insightsSort === 'calls' ? 'selected' : ''}>排序：调用次数</option>
-            <option value="low_cache" ${state.insightsSort === 'low_cache' ? 'selected' : ''}>排序：低缓存命中优先</option>
-            <option value="quota" ${state.insightsSort === 'quota' ? 'selected' : ''}>排序：Gemini 额度消耗</option>
-            <option value="recent" ${state.insightsSort === 'recent' ? 'selected' : ''}>排序：最近活跃</option>
-            <option value="peak" ${state.insightsSort === 'peak' ? 'selected' : ''}>排序：窗口峰值</option>
-          </select>
+          <button type="button" class="picker-btn picker-md ${state.openPickerId === 'sort' ? 'open' : ''}" data-action="open-picker" data-picker="sort" aria-haspopup="listbox" aria-expanded="${state.openPickerId === 'sort'}" title="切换排序维度">
+            <span class="picker-lbl">${esc(sortOpt.label)}</span>
+            <span class="picker-caret">▾</span>
+          </button>
           <label class="low-cache-toggle ${state.onlyLowCache ? 'active' : ''}">
             <input id="low-cache-check" type="checkbox" ${state.onlyLowCache ? 'checked' : ''} />
             <span>仅低缓存预警 (&lt;80%)${lowCacheCount > 0 ? ` (${lowCacheCount})` : ''}</span>
@@ -2062,7 +2506,8 @@ function renderInsightsView(): string {
                       ${projList
                         .map((p) => {
                           const metric = renderMetricDisplay(p);
-                          const lowCache = p.cacheHitRate < 80;
+                          const pCacheReported = p.hasCacheReporting !== false && (p.cacheRead > 0 || p.hasCacheReporting === true);
+                          const lowCache = pCacheReported && p.cacheHitRate < 80;
                           const gBarW = Math.min(100, Math.max(p.geminiQuotaPct > 0 ? 4 : 0, p.geminiQuotaPct));
                           return `
                             <tr class="st-row" data-action="drill-project" data-val="${esc(p.projectKey)}">
@@ -2087,7 +2532,7 @@ function renderInsightsView(): string {
                                 </div>
                                 ${renderTokenMixBar(p.inputBilled, p.cacheRead, p.outputTokens)}
                               </td>
-                              <td class="col-num ${lowCache ? 'txt-warn' : ''}">${p.cacheHitRate.toFixed(1)}%</td>
+                              <td class="col-num ${lowCache ? 'txt-warn' : ''}">${pCacheReported ? `${p.cacheHitRate.toFixed(1)}%` : '—'}</td>
                               <td class="col-quota">
                                 <div class="quota-top"><strong>${p.geminiQuotaPct > 0 ? `${p.geminiQuotaPct.toFixed(1)}%` : '—'}</strong></div>
                                 ${p.geminiQuotaPct > 0 ? `<div class="quota-bar"><span style="width:${gBarW.toFixed(1)}%"></span></div>` : ''}
@@ -2166,14 +2611,18 @@ function render(opts: { preserveScroll?: boolean; scrollToId?: string } = {}) {
         </nav>
       </div>
       <div class="top-right">
-        <select id="session-select" class="select-sm" title="切换分析的 Antigravity 会话">
-          ${state.sessions
-            .map(
-              (s) =>
-                `<option value="${esc(s.conversationId)}" ${s.conversationId === currentId ? 'selected' : ''}>${s.isSubagent ? '↳ ' : ''}${esc(s.title.slice(0, 42))} (${fmtTok(s.stats.peakContext)})</option>`,
-            )
-            .join('')}
-        </select>
+        ${(() => {
+          const curSess = state.sessions.find((s) => s.conversationId === currentId);
+          const sessLbl = curSess
+            ? `${curSess.isSubagent ? '↳ ' : ''}${curSess.title.slice(0, 34)} (${fmtTok(curSess.stats.peakContext)})`
+            : state.session
+              ? `${state.session.title.slice(0, 34)} (${fmtTok(state.session.stats.peakContext)})`
+              : '选择会话';
+          return `<button type="button" class="picker-btn picker-session ${state.openPickerId === 'session' ? 'open' : ''}" data-action="open-picker" data-picker="session" aria-haspopup="listbox" aria-expanded="${state.openPickerId === 'session'}" title="切换分析的 Antigravity 会话">
+            <span class="picker-lbl">${esc(sessLbl)}</span>
+            <span class="picker-caret">▾</span>
+          </button>`;
+        })()}
         <button class="btn btn-xs btn-ghost" data-action="refresh" title="重新读取会话日志">↻</button>
       </div>
     </header>
@@ -2563,8 +3012,510 @@ document.addEventListener('click', (e) => {
       render({ preserveScroll: true });
       break;
     }
+    case 'comp-bar-jump': {
+      const cat = (el.dataset.val || '') as CompKey;
+      if (!cat) break;
+      if (cat === 'system') {
+        state.focusedCompKey = state.focusedCompKey === 'system' ? '' : 'system';
+        showToast('系统提示词与工具定义为模型内置基线，已在时间线高亮');
+        render({ preserveScroll: true });
+      } else {
+        state.subTab = 'browser';
+        state.browserCat = state.browserCat === cat ? 'all' : cat;
+        state.assistantKind = 'all';
+        state.browserPageLimit = 100;
+        render({ preserveScroll: true, scrollToId: 'sub-panel-card' });
+      }
+      break;
+    }
+    case 'stat-jump': {
+      const kind = el.dataset.val || '';
+      hideHoverTip(true);
+      if (kind === 'subagents') {
+        state.tab = 'fleet';
+        render({ preserveScroll: false });
+      } else if (kind === 'commands') {
+        state.subTab = 'commands';
+        render({ preserveScroll: true, scrollToId: 'sub-panel-card' });
+      } else if (kind === 'files') {
+        state.subTab = 'files';
+        render({ preserveScroll: true, scrollToId: 'sub-panel-card' });
+      } else if (kind === 'skills') {
+        state.subTab = 'browser';
+        state.browserCat = 'skills';
+        render({ preserveScroll: true, scrollToId: 'sub-panel-card' });
+      } else if (kind === 'tools') {
+        state.subTab = 'browser';
+        state.browserCat = 'tools';
+        render({ preserveScroll: true, scrollToId: 'sub-panel-card' });
+      }
+      break;
+    }
+    case 'copy-browser-item': {
+      const id = el.dataset.id || '';
+      const item = state.session?.browserItems.find((x) => x.id === id);
+      if (!item) break;
+      void copyTextToClipboard(getBrowserItemCopyText(item)).then((ok) => {
+        state.copyStatus.set(id, ok ? 'ok' : 'err');
+        if (!ok) showToast('复制失败，请手动选中正文复制');
+        render({ preserveScroll: true });
+        window.setTimeout(() => {
+          if (state.copyStatus.get(id)) {
+            state.copyStatus.delete(id);
+            render({ preserveScroll: true });
+          }
+        }, 1800);
+      });
+      break;
+    }
+    case 'retry-browser-item': {
+      const id = el.dataset.id || '';
+      if (id) void fetchBrowserItemFull(id);
+      break;
+    }
+    case 'jump-fleet-ev': {
+      const id = el.dataset.id || '';
+      if (!id) break;
+      state.selectedMemberId = '';
+      state.fleetKindFilter = 'all';
+      state.expandedFleetEventIds.add(id);
+      render({ preserveScroll: true, scrollToId: `fe-${id}` });
+      break;
+    }
+    case 'open-picker': {
+      const pid = (el.dataset.picker || '') as '' | 'session' | 'curve' | 'sort';
+      if (!pid) break;
+      if (state.openPickerId === pid) {
+        closePicker();
+      } else {
+        openPickerPopover(pid, el);
+      }
+      break;
+    }
+    case 'pick-option': {
+      const pid = el.dataset.picker || '';
+      const val = el.dataset.val || '';
+      closePicker();
+      if (pid === 'session' && val) {
+        void loadSession(val);
+      } else if (pid === 'curve') {
+        state.trendCurve = (val as CurveMetric) || 'none';
+        savePrefs();
+        render({ preserveScroll: true });
+      } else if (pid === 'sort') {
+        state.insightsSort = (val as typeof state.insightsSort) || 'tokens';
+        render({ preserveScroll: true });
+      }
+      break;
+    }
   }
 });
+
+// --- Independent body-level overlays (#hover-tip and #picker-popover) ---
+let hoverTipEl: HTMLDivElement | null = null;
+let hoverHideTimer = 0;
+let hoverLockedByPointer = false;
+let pickerEl: HTMLDivElement | null = null;
+
+function ensureHoverTipEl(): HTMLDivElement {
+  if (!hoverTipEl) {
+    hoverTipEl = document.createElement('div');
+    hoverTipEl.id = 'hover-tip';
+    hoverTipEl.className = 'hover-tip';
+    hoverTipEl.setAttribute('role', 'tooltip');
+    hoverTipEl.addEventListener('mouseenter', () => {
+      hoverLockedByPointer = true;
+      window.clearTimeout(hoverHideTimer);
+    });
+    hoverTipEl.addEventListener('mouseleave', () => {
+      hoverLockedByPointer = false;
+      hideHoverTip(false);
+    });
+    document.body.appendChild(hoverTipEl);
+  }
+  return hoverTipEl;
+}
+
+function ensurePickerEl(): HTMLDivElement {
+  if (!pickerEl) {
+    pickerEl = document.createElement('div');
+    pickerEl.id = 'picker-popover';
+    pickerEl.className = 'picker-popover';
+    pickerEl.setAttribute('role', 'listbox');
+    document.body.appendChild(pickerEl);
+  }
+  return pickerEl;
+}
+
+function hideHoverTip(immediate = false) {
+  window.clearTimeout(hoverHideTimer);
+  const doHide = () => {
+    if (hoverLockedByPointer && !immediate) return;
+    if (hoverTipEl) {
+      hoverTipEl.classList.remove('show');
+      hoverTipEl.innerHTML = '';
+    }
+  };
+  if (immediate) {
+    hoverLockedByPointer = false;
+    doHide();
+  } else {
+    hoverHideTimer = window.setTimeout(doHide, 130);
+  }
+}
+
+function closePicker() {
+  if (pickerEl) {
+    pickerEl.classList.remove('show');
+    pickerEl.innerHTML = '';
+  }
+  if (state.openPickerId) {
+    state.openPickerId = '';
+    document.querySelectorAll('.picker-btn.open').forEach((b) => {
+      b.classList.remove('open');
+      b.setAttribute('aria-expanded', 'false');
+    });
+  }
+}
+
+function positionFloatingBox(box: HTMLElement, anchor: DOMRect, preferAbove = false) {
+  box.style.left = '0px';
+  box.style.top = '0px';
+  box.classList.add('show');
+  const rect = box.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 8;
+
+  let left = anchor.left;
+  if (left + rect.width > vw - 10) left = Math.max(10, anchor.right - rect.width);
+  if (left < 10) left = 10;
+
+  let top = preferAbove ? anchor.top - rect.height - gap : anchor.bottom + gap;
+  if (!preferAbove && top + rect.height > vh - 10 && anchor.top - rect.height - gap >= 10) {
+    top = anchor.top - rect.height - gap;
+  } else if (preferAbove && top < 10 && anchor.bottom + rect.height + gap <= vh - 10) {
+    top = anchor.bottom + gap;
+  }
+  top = Math.max(10, Math.min(vh - rect.height - 10, top));
+
+  box.style.left = `${Math.round(left)}px`;
+  box.style.top = `${Math.round(top)}px`;
+}
+
+function buildStepHoverHtml(p: StepPoint, idx: number): string {
+  const title =
+    state.trendGranularity === 'turn'
+      ? `第 ${p.turn} 轮`
+      : `第 ${p.turn} 轮 · 第 ${p.seq || idx + 1} 步`;
+  const d = p.deltaTokens || 0;
+  const deltaStr = `${d >= 0 ? '+' : ''}${fmtTok(d)}`;
+  const cacheStr = formatCacheRateLabel(p.cacheRate, p.cacheRateValid);
+
+  const deltaRows = COMP_META.map((m) => ({
+    m,
+    v: Number(p.categoryDeltas?.[m.key] || 0),
+  }))
+    .filter((x) => x.v !== 0)
+    .sort((a, b) => Math.abs(b.v) - Math.abs(a.v));
+
+  const b = p.brief || ({} as StepPoint['brief']);
+  const inputs = b.inputs || [];
+  const calls = b.calls || [];
+  const respText = b.responseText ?? (!calls.length && !b.thinking ? b.response : '');
+
+  return `
+    <div class="ht-card ht-step">
+      <div class="ht-head">
+        <span class="ht-title">${esc(title)}</span>
+        <span class="ht-delta ${d < 0 ? 'neg' : d > 0 ? 'pos' : ''}">${esc(deltaStr)}</span>
+      </div>
+      <div class="ht-sub">
+        <span>Prompt <strong>${fmtTok(p.promptTokens)}</strong></span>
+        <span>· 缓存 <strong>${esc(cacheStr)}</strong></span>
+        ${typeof p.durationSec === 'number' ? `<span>· ${p.durationSec.toFixed(1)}s</span>` : ''}
+        ${typeof p.throughputTps === 'number' ? `<span>· ${p.throughputTps.toFixed(0)} t/s</span>` : ''}
+      </div>
+      ${
+        deltaRows.length > 0
+          ? `<div class="ht-section">
+              ${deltaRows
+                .map(
+                  ({ m, v }) => `<div class="ht-kv">
+                    <span class="ht-k"><span class="dot" style="background:${m.color}"></span>${esc(m.label)}</span>
+                    <strong class="ht-v ${v < 0 ? 'neg' : ''}">${v > 0 ? '+' : ''}${fmtTok(v)}</strong>
+                  </div>`,
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
+      <div class="ht-section ht-brief">
+        ${b.user ? `<div class="ht-line"><span class="ht-tag tag-user">User</span><span class="ht-txt">${esc(b.user)}</span></div>` : ''}
+        ${
+          inputs.length > 0
+            ? inputs
+                .slice(0, 3)
+                .map(
+                  (inp) =>
+                    `<div class="ht-line"><span class="ht-tag ${inp.kind === 'skills' ? 'tag-skill' : ''}">${esc(inp.tag)}</span><span class="ht-txt">${esc(inp.label)}</span><span class="ht-tok">${fmtTok(inp.tokens)}</span></div>`,
+                )
+                .join('') +
+              (inputs.length > 3 || (b.inputsMore || 0) > 0
+                ? `<div class="ht-more">+${Math.max(0, inputs.length - 3) + (b.inputsMore || 0)} 条新增输入</div>`
+                : '')
+            : ''
+        }
+        ${b.thinking ? `<div class="ht-line"><span class="ht-tag tag-think">Think</span><span class="ht-txt">${esc(b.thinking)}</span></div>` : ''}
+        ${respText ? `<div class="ht-line"><span class="ht-tag tag-resp">Resp</span><span class="ht-txt">${esc(respText)}</span></div>` : ''}
+        ${
+          calls.length > 0
+            ? `<div class="ht-line"><span class="ht-tag tag-call">Calls</span><span class="ht-txt">${calls
+                .slice(0, 3)
+                .map((c) => `${esc(c.name)}${c.arg ? ` › ${esc(c.arg)}` : ''}`)
+                .join(' · ')}${calls.length > 3 || (b.callsMore || 0) > 0 ? ` +${Math.max(0, calls.length - 3) + (b.callsMore || 0)}` : ''}</span></div>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function buildStatPreviewHtml(kind: string): string {
+  const s = state.session;
+  if (!s) return '';
+  if (kind === 'tools') {
+    const items = s.topTools.slice(0, 5);
+    const maxC = Math.max(1, ...items.map((x) => x.count));
+    const more = Math.max(0, s.topTools.length - 5);
+    return `
+      <div class="ht-card ht-stat">
+        <div class="ht-head"><span class="ht-title">🔧 工具调用</span><strong class="ht-total">${s.stats.toolCalls}</strong></div>
+        ${
+          items.length === 0
+            ? '<div class="ht-empty">本会话暂无工具调用</div>'
+            : `<div class="ht-bars">
+                ${items
+                  .map(
+                    (t) => `<div class="ht-bar-row">
+                      <div class="ht-bar-top"><code>${esc(t.name)}</code><span>${t.count}</span></div>
+                      <div class="ht-bar-bg"><i style="width:${Math.max(6, (t.count / maxC) * 100).toFixed(1)}%"></i></div>
+                    </div>`,
+                  )
+                  .join('')}
+                ${more > 0 ? `<div class="ht-more">还有 ${more} 个工具 · 点击查看全部</div>` : ''}
+              </div>`
+        }
+      </div>`;
+  }
+  if (kind === 'commands') {
+    const items = s.topPrograms.slice(0, 5);
+    const maxC = Math.max(1, ...items.map((x) => x.count));
+    const more = Math.max(0, s.topPrograms.length - 5);
+    const cs = s.commandSummary;
+    return `
+      <div class="ht-card ht-stat">
+        <div class="ht-head"><span class="ht-title">🖥️ 命令执行</span><strong class="ht-total">${s.stats.commandsRun}</strong></div>
+        ${cs ? `<div class="ht-sub">✅ ${cs.ok} · ❌ ${cs.error} · ⏳ ${cs.bg} · ${fmtDur(cs.totalDurationMs / 1000)}</div>` : ''}
+        ${
+          items.length === 0
+            ? '<div class="ht-empty">本会话暂无终端命令</div>'
+            : `<div class="ht-bars">
+                ${items
+                  .map(
+                    (p) => `<div class="ht-bar-row">
+                      <div class="ht-bar-top"><code>${esc(p.name)}</code><span>${p.count}</span></div>
+                      <div class="ht-bar-bg"><i style="width:${Math.max(6, (p.count / maxC) * 100).toFixed(1)}%;background:#0ea5e9"></i></div>
+                    </div>`,
+                  )
+                  .join('')}
+                ${more > 0 ? `<div class="ht-more">还有 ${more} 个程序 · 点击进入命令列表</div>` : ''}
+              </div>`
+        }
+      </div>`;
+  }
+  if (kind === 'skills') {
+    const items = s.topSkills.slice(0, 5);
+    const more = Math.max(0, s.topSkills.length - 5);
+    return `
+      <div class="ht-card ht-stat">
+        <div class="ht-head"><span class="ht-title"><span class="stat-ico-skill">🧩</span> 已加载技能</span><strong class="ht-total">${s.topSkills.length} <small>项</small></strong></div>
+        ${
+          items.length === 0
+            ? '<div class="ht-empty">本会话未加载任何 Skill</div>'
+            : `<div class="ht-skill-list">
+                ${items
+                  .map(
+                    (sk) => `<button type="button" class="ht-skill-row" ${sk.browserId ? `data-action="jump-browser" data-id="${esc(sk.browserId)}"` : 'data-action="stat-jump" data-val="skills"'}>
+                      <span class="ht-skill-name"><span class="stat-ico-skill">🧩</span> ${esc(sk.name)}</span>
+                      <span class="ht-tok">${sk.tokens ? fmtTok(sk.tokens) : `×${sk.count}`}</span>
+                    </button>`,
+                  )
+                  .join('')}
+                ${more > 0 ? `<div class="ht-more">还有 ${more} 项技能</div>` : ''}
+              </div>`
+        }
+      </div>`;
+  }
+  if (kind === 'subagents') {
+    const children = (state.fleet?.members || [])
+      .filter((m) => !m.isRoot)
+      .sort((a, b) => (a.status === 'running' ? -1 : b.status === 'running' ? 1 : 0));
+    const shown = children.slice(0, 5);
+    const more = Math.max(0, children.length - 5);
+    return `
+      <div class="ht-card ht-stat">
+        <div class="ht-head"><span class="ht-title">🤖 编队子 Agent</span><strong class="ht-total">${children.length}</strong></div>
+        ${
+          shown.length === 0
+            ? '<div class="ht-empty">本会话未派生子 Agent</div>'
+            : `<div class="ht-skill-list">
+                ${shown
+                  .map((m) => {
+                    const stTxt = m.status === 'running' ? '执行中' : m.status === 'failed' ? '失败' : '完成';
+                    const stCls = m.status === 'running' ? 'st-run' : m.status === 'failed' ? 'st-err' : 'st-ok';
+                    return `<button type="button" class="ht-skill-row" ${!m.isExternal ? `data-action="open-session" data-id="${esc(m.conversationId)}"` : 'data-action="switch-tab" data-tab="fleet"'}>
+                      <span class="ht-skill-name"><i class="st-dot ${stCls}"></i>${esc(m.role)}</span>
+                      <span class="ht-tok">${esc(stTxt)} · ${fmtTimeShort(m.lastTs)}</span>
+                    </button>`;
+                  })
+                  .join('')}
+                ${more > 0 ? `<div class="ht-more">还有 ${more} 个成员 · 点击打开编队页</div>` : ''}
+              </div>`
+        }
+      </div>`;
+  }
+  return '';
+}
+
+function openPickerPopover(pickerId: 'session' | 'curve' | 'sort', triggerEl: HTMLElement) {
+  hideHoverTip(true);
+  const pop = ensurePickerEl();
+  state.openPickerId = pickerId;
+  document.querySelectorAll('.picker-btn.open').forEach((b) => {
+    b.classList.remove('open');
+    b.setAttribute('aria-expanded', 'false');
+  });
+  triggerEl.classList.add('open');
+  triggerEl.setAttribute('aria-expanded', 'true');
+
+  let itemsHtml = '';
+  if (pickerId === 'curve') {
+    itemsHtml = CURVE_OPTIONS.map(
+      (o) => `<button type="button" class="picker-opt ${state.trendCurve === o.val ? 'selected' : ''}" role="option" aria-selected="${state.trendCurve === o.val}" data-action="pick-option" data-picker="curve" data-val="${esc(o.val)}">
+        <span class="picker-chk">${state.trendCurve === o.val ? '✓' : ''}</span>
+        <span class="picker-opt-lbl">${esc(o.label)}</span>
+      </button>`,
+    ).join('');
+  } else if (pickerId === 'sort') {
+    itemsHtml = SORT_OPTIONS.map(
+      (o) => `<button type="button" class="picker-opt ${state.insightsSort === o.val ? 'selected' : ''}" role="option" aria-selected="${state.insightsSort === o.val}" data-action="pick-option" data-picker="sort" data-val="${esc(o.val)}">
+        <span class="picker-chk">${state.insightsSort === o.val ? '✓' : ''}</span>
+        <span class="picker-opt-lbl">${esc(o.label)}</span>
+      </button>`,
+    ).join('');
+  } else if (pickerId === 'session') {
+    const curId = state.session?.conversationId || '';
+    itemsHtml = state.sessions
+      .map(
+        (s) => `<button type="button" class="picker-opt ${s.conversationId === curId ? 'selected' : ''}" role="option" aria-selected="${s.conversationId === curId}" data-action="pick-option" data-picker="session" data-val="${esc(s.conversationId)}">
+          <span class="picker-chk">${s.conversationId === curId ? '✓' : ''}</span>
+          <span class="picker-opt-lbl">${s.isSubagent ? '↳ ' : ''}${esc(s.title.slice(0, 46))}</span>
+          <span class="picker-opt-meta">${fmtTok(s.stats.peakContext)}</span>
+        </button>`,
+      )
+      .join('');
+  }
+
+  pop.innerHTML = itemsHtml || '<div class="ht-empty">无可用选项</div>';
+  const trigRect = triggerEl.getBoundingClientRect();
+  pop.style.minWidth = `${Math.max(140, Math.round(trigRect.width))}px`;
+  positionFloatingBox(pop, trigRect, false);
+}
+
+// Hover / focus delegation for floating tooltips (independent of render())
+document.addEventListener('mouseover', (e) => {
+  const target = e.target as Element | null;
+  if (!target) return;
+  const stepHit = target.closest('[data-tip-step]') as Element | null;
+  if (stepHit && state.session) {
+    const idx = Number(stepHit.getAttribute('data-tip-step') ?? -1);
+    const series = getActiveSeries(state.session);
+    const p = series[idx];
+    if (p) {
+      window.clearTimeout(hoverHideTimer);
+      const tip = ensureHoverTipEl();
+      tip.innerHTML = buildStepHoverHtml(p, idx);
+      positionFloatingBox(tip, stepHit.getBoundingClientRect(), true);
+    }
+    return;
+  }
+  const statHit = target.closest('[data-stat-tip]') as HTMLElement | null;
+  if (statHit && state.session) {
+    const kind = statHit.dataset.statTip || '';
+    const html = buildStatPreviewHtml(kind);
+    if (html) {
+      window.clearTimeout(hoverHideTimer);
+      const tip = ensureHoverTipEl();
+      tip.innerHTML = html;
+      positionFloatingBox(tip, statHit.getBoundingClientRect(), true);
+    }
+  }
+});
+
+document.addEventListener('mouseout', (e) => {
+  const target = e.target as Element | null;
+  const related = e.relatedTarget as Element | null;
+  if (!target) return;
+  if (target.closest('[data-tip-step], [data-stat-tip]')) {
+    if (related && (related.closest('#hover-tip') || related.closest('[data-tip-step], [data-stat-tip]'))) return;
+    hideHoverTip(false);
+  }
+});
+
+document.addEventListener('focusin', (e) => {
+  const target = e.target as HTMLElement | null;
+  const statHit = target?.closest?.('[data-stat-tip]') as HTMLElement | null;
+  if (statHit && state.session) {
+    const html = buildStatPreviewHtml(statHit.dataset.statTip || '');
+    if (html) {
+      window.clearTimeout(hoverHideTimer);
+      const tip = ensureHoverTipEl();
+      tip.innerHTML = html;
+      positionFloatingBox(tip, statHit.getBoundingClientRect(), true);
+    }
+  }
+});
+
+document.addEventListener('focusout', (e) => {
+  const target = e.target as HTMLElement | null;
+  const related = e.relatedTarget as HTMLElement | null;
+  if (target?.closest?.('[data-stat-tip]')) {
+    if (related?.closest?.('#hover-tip')) return;
+    hideHoverTip(false);
+  }
+});
+
+document.addEventListener('mousedown', (e) => {
+  const t = e.target as Element | null;
+  if (state.openPickerId && t && !t.closest('#picker-popover') && !t.closest('[data-action="open-picker"]')) {
+    closePicker();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    hideHoverTip(true);
+    closePicker();
+  }
+});
+
+window.addEventListener('scroll', (e) => {
+  const t = e.target as Element | null;
+  if (t && t instanceof Element && (t.closest('#picker-popover') || t.closest('#hover-tip'))) return;
+  hideHoverTip(true);
+  closePicker();
+}, true);
 
 // Register handlers BEFORE connect()
 app.ontoolinput = ({ arguments: args }) => {
