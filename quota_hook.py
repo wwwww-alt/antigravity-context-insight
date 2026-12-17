@@ -33,7 +33,12 @@ def _run_worker(event: str, cid: str, transcript: str) -> None:
 
 
 def _spawn_detached(event: str, cid: str, transcript: str) -> None:
-    cmd = [sys.executable, str(Path(__file__).resolve()), "--worker", event, cid, transcript]
+    exe = sys.executable
+    if os.name == "nt":
+        pythonw = Path(exe).with_name("pythonw.exe")
+        if pythonw.is_file():
+            exe = str(pythonw)
+    cmd = [exe, str(Path(__file__).resolve()), "--worker", event, cid, transcript]
     kwargs: dict = {
         "cwd": str(PLUGIN_ROOT),
         "env": os.environ.copy(),
@@ -43,8 +48,14 @@ def _spawn_detached(event: str, cid: str, transcript: str) -> None:
         "close_fds": True,
     }
     if os.name == "nt":
-        # DETACHED_PROCESS (0x8) | CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x200)
-        kwargs["creationflags"] = 0x00000008 | 0x08000000 | 0x00000200
+        # CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x200)
+        # Note: Do NOT combine with DETACHED_PROCESS (0x8), which causes CREATE_NO_WINDOW to be ignored
+        # and makes the venv launcher allocate a visible console window for its child python.exe.
+        kwargs["creationflags"] = 0x08000000 | 0x00000200
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs["startupinfo"] = si
     else:
         kwargs["start_new_session"] = True
     try:

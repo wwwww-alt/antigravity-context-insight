@@ -2,6 +2,26 @@
 
 本项目遵循语义化版本规范（Semantic Versioning）。
 
+## [v1.4.1] - 2026-12-18
+
+> 为无 LS 环境变量环境补齐官方 `agy usage --json` CLI 额度采集通道与毫秒级异步热缓存，完善 UTC 统一差分归因口径，并彻底修复 Windows 下周期 Hook 弹出黑框的问题。
+
+### ✨ 新增与增强（官方 CLI 双通道采集与异步热缓存）
+- **官方 `agy usage --json` CLI 采集通道（`quota_ledger.py`）**：
+  - 优先走本地 LS `GetUserStatus`，无 LS 环境变量时自动回退官方 `agy` CLI（JSON 到达即提前结束子进程，避免等待 CLI 退出耗时），并补充识别 `3p-`（Claude 桶）、`orchestrator`（Gemini 桶）与周配额字段。
+- **毫秒级磁盘热缓存与异步刷新（`quota_ledger.py` + `analytics.py`）**：
+  - 新增 `.cache/quota_live_cache.json` 实时磁盘缓存、跨进程单飞抓取锁 `.cache/.quota_fetch.lock` 及 `trigger_background_snapshot()` 后台刷新线程；`analytics.py` 打开洞察页时优先毫秒级热返回缓存并在缓存超过 `25s` 时异步刷新，消除页面阻塞。
+- **UTC 统一时间边界与纯净样本口径**：
+  - 升级差分记账时间边界为 UTC 统一比较：5h 窗口重置后仅归因新窗口内增量 Token，未追踪新会话仅归因上次快照后的增量，且仅在紧凑时间窗（`<= 1800s`）的单会话样本标记为纯净样本（`pure`）。
+- **Hook 触发与防抖优化（`quota_hook.py`）**：
+  - 移除 LS 环境变量前置限制使 CLI 环境也能正常记账；`Stop` 延迟 `0.35s` 等待最终响应落盘、非 `Stop` 增加 `15s` 冷却防抖，长任务采样间隔调整为每 12 步。
+
+### 🐛 修复（Windows 静默后台 Hook）
+- **消除 Windows 黑色控制台弹窗（`quota_hook.py`）**：
+  - 修复 Windows 下每轮 `PreInvocation` / `Stop` 触发时频繁弹出纯黑 `.venv\Scripts\python.exe` 控制台窗口的问题：`_spawn_detached()` 优先改用同目录无控制台版 `pythonw.exe`，移除与 `CREATE_NO_WINDOW` 冲突的 `DETACHED_PROCESS (0x00000008)` 标志，仅保留 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` 并补充 `STARTUPINFO`（`SW_HIDE`）双保险。
+
+---
+
 ## [v1.4.0] - 2026-12-15
 
 > 彻底解决单会话 5h 额度反推不准与跳变问题：上线**零轮询事件 Hook 实时差分记账**、**双配额桶追踪（Gemini + Claude）**与**纯 Python 非负最小二乘（NNLS）自学习权重校准**，并同步完成时间线控件全面中文化。

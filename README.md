@@ -8,7 +8,7 @@
   <strong>Google Antigravity 上下文透视、实时 5h 额度差分记账与多 Agent 编队协作插件（MCP App · SEP-1865）</strong>
 </p>
 
-> **原作者致谢与参考声明**：本项目的设计理念、视图划分（上下文 / 编队 / 洞察）与核心分析维度深度参考并致敬了 [@bowenliang123](https://github.com/bowenliang123) 开发的 DeepSeek Harness 官方推荐插件 [**bowenliang123/dsh-context**](https://github.com/bowenliang123/dsh-context)（Apache-2.0）。本项目面向 **Google Antigravity** 平台基于 Python MCP Server、生命周期 Hooks 与 `@modelcontextprotocol/ext-apps` 独立重新实现，直接解析 Antigravity 原生 `transcript.jsonl` 日志、本地协作回执与 `GetUserStatus` 实时配额。
+> **原作者致谢与参考声明**：本项目的设计理念、视图划分（上下文 / 编队 / 洞察）与核心分析维度深度参考并致敬了 [@bowenliang123](https://github.com/bowenliang123) 开发的 DeepSeek Harness 官方推荐插件 [**bowenliang123/dsh-context**](https://github.com/bowenliang123/dsh-context)（Apache-2.0）。本项目面向 **Google Antigravity** 平台基于 Python MCP Server、生命周期 Hooks 与 `@modelcontextprotocol/ext-apps` 独立重新实现，直接解析 Antigravity 原生 `transcript.jsonl` 日志、本地协作回执与 `GetUserStatus` / 官方 `agy usage --json` 实时配额。
 
 ---
 
@@ -50,7 +50,7 @@
 
 一键汇总本机历史 Antigravity 会话（磁盘摘要缓存毫秒级热加载），提供 `今天 / 近 7 天 / 近 30 天 / 全部` 视图、**5h 实时额度 KPI**（同时展示 **Gemini** 与 **Claude** 双配额桶剩余比例、重置倒计时与回归拟合 `R²` 状态）以及表格式 **「按会话与项目统计」**：
 
-- **实时差分记账 + 自学习校准**：通过非阻塞事件 Hook（`PreInvocation` / `Stop`）采集 8 位精度 `remainingFraction` 差分，单会话 100% 精准归账、外部空闲消耗隔离不串账；记账前历史会话采用持久化多窗口中位数与 NNLS 回归权重估算。
+- **实时差分记账 + 自学习校准**：通过无窗口非阻塞事件 Hook（`PreInvocation` / `Stop`，支持 LS 环回与官方 `agy usage --json` CLI 双通道回退及磁盘热缓存）采集 8 位精度 `remainingFraction` 差分，单会话 100% 精准归账、外部空闲消耗隔离不串账；记账前历史会话采用持久化多窗口中位数与 NNLS 回归权重估算。
 - **诚实口径标识**：额度列用 **🟢 实心绿点（精确到 `0.01%`）** 标注实时差分实测值、**◐ 半点（`~`）** 标注部分实测混合值、**`≈`** 标注历史校准估算值；Claude 会话自动展示紫色 `Claude` 徽章与进度条。
 
 ![跨会话全局洞察、实时 5h 额度差分记账与双配额桶](docs/screenshots/04-insights-overview.png)

@@ -80,5 +80,5 @@ $HooksConfig = @{
 Set-Content -Path (Join-Path $TargetDir "hooks.json") -Value $HooksConfig -Encoding UTF8
 
 Write-Host ""
-Write-Host "Installed successfully! (v1.4.0 with real-time 5h Quota Ledger hooks)"
+Write-Host "Installed successfully! (v1.4.1 with real-time 5h Quota Ledger hooks)"
 Write-Host "Open Antigravity -> side pane '+' menu, left sidebar -> Context Insight, or type /context in chat."

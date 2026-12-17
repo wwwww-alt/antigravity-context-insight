@@ -69,5 +69,5 @@ cat > "${TARGET_DIR}/hooks.json" <<EOF
 EOF
 
 echo ""
-echo "Installed successfully! (v1.4.0 with real-time 5h Quota Ledger hooks)"
+echo "Installed successfully! (v1.4.1 with real-time 5h Quota Ledger hooks)"
 echo "Open Antigravity -> side pane '+' menu, left sidebar -> Context Insight, or type /context in chat."
