@@ -2351,15 +2351,28 @@ def build_fleet_payload(
 
 
 def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[str, Any]:
-    # Capture a fresh real-time differential ledger snapshot on Insights open (fast ~15ms loopback)
-    try:
-        quota_ledger.record_snapshot(event="insights_open", timeout=0.9)
-    except Exception:
-        pass
+    # Fast loopback snapshot when LS env vars exist; otherwise use instant cache + non-blocking background CLI refresh
+    if quota_ledger._has_ls_env():
+        try:
+            quota_ledger.record_snapshot(event="insights_open", timeout=0.9, allow_cli=False)
+        except Exception:
+            pass
+        live_all = quota_ledger.fetch_live_buckets(timeout=1.2, allow_cli=False)
+    else:
+        live_all, cache_age = quota_ledger.get_cached_live_buckets(max_age_s=3600.0)
+        if not live_all.get("available"):
+            # Cold start with no hook cache yet: do one bounded official `agy usage --json` fetch
+            try:
+                quota_ledger.record_snapshot(event="insights_open", allow_cli=True, cli_timeout=7.0, min_interval_s=0.0)
+            except Exception:
+                pass
+            live_all, _ = quota_ledger.get_cached_live_buckets(max_age_s=3600.0)
+        elif cache_age > 25.0:
+            # Return cached live buckets in <1ms and refresh asynchronously via official `agy usage --json`
+            quota_ledger.trigger_background_snapshot(event="insights_open", min_interval_s=20.0)
 
     details = _load_recent_summaries(limit=160)
     ls_meta = _fetch_ls_trajectories()
-    live_all = quota_ledger.fetch_live_buckets(timeout=1.2)
     live_buckets = live_all.get("buckets") or {}
     tier_name = str(live_all.get("tier") or "")
     live_gemini = live_buckets.get("gemini") or {

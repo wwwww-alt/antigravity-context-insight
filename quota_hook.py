@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parent
@@ -14,11 +15,18 @@ def _run_worker(event: str, cid: str, transcript: str) -> None:
     import quota_ledger
 
     try:
+        # On Stop, wait briefly so Antigravity finishes flushing the final PLANNER_RESPONSE line
+        if event == "Stop":
+            time.sleep(0.35)
+        min_gap = 0.0 if event == "Stop" else 15.0
         quota_ledger.record_snapshot(
             event=event,
             trigger_cid=cid,
             trigger_transcript=transcript,
-            timeout=1.0,
+            timeout=0.9,
+            allow_cli=True,
+            cli_timeout=10.0,
+            min_interval_s=min_gap,
         )
     except Exception:
         pass
@@ -35,8 +43,8 @@ def _spawn_detached(event: str, cid: str, transcript: str) -> None:
         "close_fds": True,
     }
     if os.name == "nt":
-        # DETACHED_PROCESS (0x8) | CREATE_NO_WINDOW (0x08000000)
-        kwargs["creationflags"] = 0x00000008 | 0x08000000
+        # DETACHED_PROCESS (0x8) | CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x200)
+        kwargs["creationflags"] = 0x00000008 | 0x08000000 | 0x00000200
     else:
         kwargs["start_new_session"] = True
     try:
@@ -46,8 +54,9 @@ def _spawn_detached(event: str, cid: str, transcript: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) >= 5 and sys.argv[1] == "--worker":
-        _run_worker(sys.argv[2], sys.argv[3], sys.argv[4])
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        transcript_arg = sys.argv[4] if len(sys.argv) >= 5 else ""
+        _run_worker(sys.argv[2], sys.argv[3], transcript_arg)
         return
 
     event = ""
@@ -70,12 +79,12 @@ def main() -> None:
     if event == "Stop":
         should_capture = True
     elif event == "PreInvocation":
-        # Capture baseline before turn start (invocationNum==0) and periodically on long runs
-        should_capture = inv_num == 0 or (inv_num > 0 and inv_num % 10 == 0)
+        # Capture baseline before turn start (invocationNum==0) and periodically on long autonomous runs
+        should_capture = inv_num == 0 or (inv_num > 0 and inv_num % 12 == 0)
     elif event == "SessionStart":
         should_capture = True
 
-    if should_capture and os.environ.get("ANTIGRAVITY_LS_ADDRESS") and os.environ.get("ANTIGRAVITY_CSRF_TOKEN"):
+    if should_capture:
         _spawn_detached(event, cid, transcript)
 
     # Emit strict valid protojson output immediately so the agent loop is never blocked
