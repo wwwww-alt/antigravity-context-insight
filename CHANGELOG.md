@@ -2,6 +2,29 @@
 
 本项目遵循语义化版本规范（Semantic Versioning）。
 
+## [v1.4.2] - 2026-12-20
+
+> 修复 5h 额度差分记账在同窗口回弹时的误重置翻倍与吞步问题，补充 NNLS 输出权重合理性校验与退化回退，并修复多项并发、时区与混合模型分桶边界 Bug。
+
+### 🐛 修复内容
+- **单调低水位线 & 同窗口防误重置（`quota_ledger.py`）**：
+  - 新增 `_is_window_reset()`：当 `resetTime` 仍处于同一 5h 窗口（允许 60 秒时钟偏差）时，不再因剩余额度接口轻微向上回弹误判为重置；仅在 `resetTime` 真正推进或满血回到 `100%` 时触发重置。
+  - 在 `record_snapshot()` 中维护 `lowWaterFraction` / `lowWaterTs` 单调低水位线：延迟结算或短暂回弹（未跌破低水位线）时不记空账、不推进 `sessionCursors`，待下次净扣减时合并归因所有累积步数。
+  - 新增 `repair_ledger_and_state()`：可自动清理历史同窗口误重置与回弹重复记录，按低水位线重算差值并重建 `sessionMeasured`。
+- **NNLS 权重合理性校验与退化回退（`quota_ledger.py`）**：
+  - `refit_calibration_from_ledger()` 新增约束校验（`cIn > 1e-4` 且 `cOut >= 0.5 × cIn`），拒绝共线样本把输出 Token 权重压成 `0.0` 的病态拟合；样本不足或拟合被拒时自动回退至 `fitted: false`、标准权重 `{in: 1.0, cache: 0.1, out: 4.0}` 与各 5h 窗口中位数基准。
+- **短对话 `Stop` 采样与跨间隙扫描修复（`quota_ledger.py`）**：
+  - 将 `Stop` 事件等待 `FETCH_LOCK_FILE` 超时从 `2.0s` 放宽至 `12.0s`（非 `Stop` 为 `0.25s`），避免撞上开场 `PreInvocation` CLI 抓取而丢失末轮采样。
+  - 基于 `earliest_prev_dt` / `earliest_win_dt` 动态计算 `scan_age_s`（上限 `18000s`），解决超过 15 分钟后的延迟结算会话漏扫问题。
+- **混合模型分桶 `0` 值串桶、UTC 时区统一与死代码清理（`analytics.py`）**：
+  - `build_row()` 中 Gemini 分桶改用 `"geminiInputBilled" in st` 显式键判断，修复 `0` 值被 `or` 误回退到包含 Claude 的 `total*` 字段的问题。
+  - `_parse_iso()` 对无时区字符串补齐 UTC，消除与带时区窗口边界比较时的 `TypeError`。
+  - 移除已废弃未调用的 `_fetch_live_gemini_quota()`。
+- **Windows 并发原子写文件重试与清理（`quota_ledger.py` + `analytics.py`）**：
+  - 新增 `_atomic_replace_text()`：使用带进程/线程 ID 的唯一临时文件并在 `os.replace` 遇 `PermissionError` 时重试最多 5 次、失败清理 `.tmp`；账本 `>2.5 MB` 截断、账本修复重写及 `_save_summary_disk_cache()` 均改为安全原子替换。
+
+---
+
 ## [v1.4.1] - 2026-12-18
 
 > 为无 LS 环境变量环境补齐官方 `agy usage --json` CLI 额度采集通道与毫秒级异步热缓存，完善 UTC 统一差分归因口径，并彻底修复 Windows 下周期 Hook 弹出黑框的问题。

@@ -8,7 +8,7 @@ import sqlite3
 import time
 import urllib.request
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -77,20 +77,35 @@ def _load_summary_disk_cache() -> dict[str, dict[str, Any]]:
 
 
 def _save_summary_disk_cache(entries: dict[str, dict[str, Any]]) -> None:
+    tmp: Path | None = None
     try:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         # Keep bounded to most recent 400 entries by mtime
         if len(entries) > 400:
             ranked = sorted(entries.items(), key=lambda kv: float(kv[1].get("mtime") or 0), reverse=True)[:400]
             entries = dict(ranked)
-        tmp = SUMMARY_CACHE_FILE.with_suffix(".tmp")
+        tmp = SUMMARY_CACHE_FILE.with_suffix(f".{os.getpid()}.{int(time.time() * 1000) % 100000}.tmp")
         tmp.write_text(
             json.dumps({"version": SUMMARY_CACHE_VERSION, "entries": entries}, ensure_ascii=False),
             encoding="utf-8",
         )
-        os.replace(tmp, SUMMARY_CACHE_FILE)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, SUMMARY_CACHE_FILE)
+                tmp = None
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
     except Exception:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 def _read_dsh_projcache_stats(native_sid: str) -> dict[str, Any]:
@@ -383,49 +398,6 @@ def _fetch_ls_trajectories() -> dict[str, dict[str, Any]]:
     return out
 
 
-def _fetch_live_gemini_quota() -> dict[str, Any]:
-    data = _ls_post("GetUserStatus", {}, ttl=20.0)
-    result: dict[str, Any] = {
-        "available": False,
-        "remainingPct": None,
-        "consumedPct": None,
-        "resetTime": "",
-        "windowStartIso": "",
-        "windowEndIso": "",
-    }
-    if not data:
-        return result
-    configs = (
-        data.get("userStatus", {})
-        .get("cascadeModelConfigData", {})
-        .get("clientModelConfigs", [])
-    )
-    if not isinstance(configs, list):
-        return result
-    for cfg in configs:
-        label = str(cfg.get("label") or "")
-        q = cfg.get("quotaInfo") or {}
-        if "gemini" in label.lower() and isinstance(q.get("remainingFraction"), (int, float)):
-            rem = max(0.0, min(1.0, float(q["remainingFraction"])))
-            reset_ts = str(q.get("resetTime") or "")
-            win_start = ""
-            dt_reset = _parse_iso(reset_ts)
-            if dt_reset:
-                win_start = (dt_reset - timedelta(hours=5)).isoformat()
-            result.update(
-                {
-                    "available": True,
-                    "remainingPct": round(rem * 100.0, 1),
-                    "consumedPct": round((1.0 - rem) * 100.0, 1),
-                    "resetTime": reset_ts,
-                    "windowStartIso": win_start,
-                    "windowEndIso": reset_ts,
-                }
-            )
-            break
-    return result
-
-
 def format_model_name(model: str) -> str:
     raw = (model or "").strip()
     if not raw or raw == "unknown":
@@ -529,7 +501,10 @@ def _parse_iso(ts: str) -> datetime | None:
         t = ts.strip()
         if t.endswith("Z"):
             t = t[:-1] + "+00:00"
-        return datetime.fromisoformat(t)
+        dt = datetime.fromisoformat(t)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
     except Exception:
         return None
 
@@ -2512,10 +2487,10 @@ def get_insights_payload(range_key: str = "30d", day_filter: str = "") -> dict[s
             b_steps = int(st.get("claudeSteps") or 0)
             b_unit = cla_unit
         elif q_bucket == "gemini":
-            b_in = int(st.get("geminiInputBilled") or st.get("totalInputBilled") or 0)
-            b_cache = int(st.get("geminiCacheRead") or st.get("totalCacheRead") or 0)
-            b_out = int(st.get("geminiOutputTokens") or st.get("totalOutputTokens") or 0)
-            b_steps = int(st.get("geminiSteps") or st.get("modelSteps") or 0)
+            b_in = int(st["geminiInputBilled"] if "geminiInputBilled" in st else (st.get("totalInputBilled") or 0))
+            b_cache = int(st["geminiCacheRead"] if "geminiCacheRead" in st else (st.get("totalCacheRead") or 0))
+            b_out = int(st["geminiOutputTokens"] if "geminiOutputTokens" in st else (st.get("totalOutputTokens") or 0))
+            b_steps = int(st["geminiSteps"] if "geminiSteps" in st else (st.get("modelSteps") or 0))
             b_unit = gem_unit
         else:
             b_in = b_cache = b_out = b_steps = 0

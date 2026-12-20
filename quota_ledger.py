@@ -107,14 +107,33 @@ def _load_json(path: Path, default: Any) -> Any:
     return default
 
 
-def _save_json_atomic(path: Path, data: Any) -> None:
+def _atomic_replace_text(path: Path, text: str) -> None:
+    tmp: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(f".{os.getpid()}.{int(time.time() * 1000) % 100000}.tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.{int(time.time() * 1000) % 100000}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                tmp = None
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
     except Exception:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def _save_json_atomic(path: Path, data: Any) -> None:
+    _atomic_replace_text(path, json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def _has_ls_env() -> bool:
@@ -655,7 +674,7 @@ def _append_ledger(record: dict[str, Any]) -> None:
         if LEDGER_FILE.stat().st_size > 2_500_000:
             lines = LEDGER_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) > 4000:
-                LEDGER_FILE.write_text("\n".join(lines[-3000:]) + "\n", encoding="utf-8")
+                _atomic_replace_text(LEDGER_FILE, "\n".join(lines[-3000:]) + "\n")
     except Exception:
         pass
 
@@ -732,21 +751,45 @@ def refit_calibration_from_ledger(cal: dict[str, Any] | None = None) -> dict[str
     changed = False
     for bname, rows in samples_by_bucket.items():
         reg = cal[bname].setdefault("regression", {})
-        reg["sampleCount"] = len(rows)
+        wrecs = cal[bname].get("windowRecords") or {}
+        vals = [
+            float(v["tokensPer1Pct"])
+            for v in wrecs.values()
+            if isinstance(v, dict) and v.get("tokensPer1Pct")
+        ]
+        median_unit = float(statistics.median(vals)) if vals else DEFAULT_TOKENS_PER_1PCT[bname]
+        prev_count = int(reg.get("sampleCount") or 0)
+
         if len(rows) < MIN_PURE_SAMPLES_FOR_FIT:
+            if reg.get("fitted") or prev_count != len(rows):
+                reg.update(
+                    {
+                        "fitted": False,
+                        "cIn": 0.0,
+                        "cCache": 0.0,
+                        "cOut": 0.0,
+                        "relWeights": dict(DEFAULT_WEIGHTS),
+                        "sampleCount": len(rows),
+                        "r2": 0.0,
+                    }
+                )
+                cal[bname]["tokensPer1Pct"] = round(median_unit, 1)
+                changed = True
             continue
+
         recent = rows[-200:]
         xs = [(r[0], r[1], r[2]) for r in recent]
         ys = [r[3] for r in recent]
         w, r2 = _fit_nnls_3(xs, ys)
-        if r2 >= 0.65 and sum(w) > 1e-5 and max(w) < 50.0:
-            base = w[0] if w[0] > 1e-4 else (max(w) or 1.0)
+        is_sane = r2 >= 0.65 and sum(w) > 1e-5 and max(w) < 50.0 and w[0] > 1e-4 and w[2] >= w[0] * 0.5
+        if is_sane:
+            base = w[0]
             rel = {
-                "in": round(w[0] / base, 3) if w[0] > 0 else 1.0,
+                "in": round(w[0] / base, 3),
                 "cache": round(w[1] / base, 4),
                 "out": round(w[2] / base, 3),
             }
-            eff_unit = (100_000.0 / base) if base > 1e-6 else cal[bname]["tokensPer1Pct"]
+            eff_unit = 100_000.0 / base
             eff_unit = max(MIN_TOKENS_PER_1PCT, min(MAX_TOKENS_PER_1PCT, eff_unit))
             reg.update(
                 {
@@ -762,6 +805,26 @@ def refit_calibration_from_ledger(cal: dict[str, Any] | None = None) -> dict[str
             )
             cal[bname]["tokensPer1Pct"] = round(eff_unit, 1)
             changed = True
+        else:
+            r2_rounded = round(max(0.0, r2), 4)
+            if (
+                reg.get("fitted")
+                or prev_count != len(rows)
+                or abs(float(reg.get("r2") or 0.0) - r2_rounded) > 1e-5
+            ):
+                reg.update(
+                    {
+                        "fitted": False,
+                        "cIn": 0.0,
+                        "cCache": 0.0,
+                        "cOut": 0.0,
+                        "relWeights": dict(DEFAULT_WEIGHTS),
+                        "sampleCount": len(rows),
+                        "r2": r2_rounded,
+                    }
+                )
+                cal[bname]["tokensPer1Pct"] = round(median_unit, 1)
+                changed = True
 
     if changed:
         _save_json_atomic(CALIBRATION_FILE, cal)
@@ -800,6 +863,31 @@ def update_window_calibration(
     return cal
 
 
+def _is_window_reset(prev_b: dict[str, Any], cur_b: dict[str, Any], prev_low_water: float) -> bool:
+    """Detect genuine 5h quota window reset while ignoring same-window upward jitter/refunds."""
+    prev_reset = str(prev_b.get("resetTime") or "").strip()
+    cur_reset = str(cur_b.get("resetTime") or "").strip()
+    cur_rem = float(cur_b.get("remainingFraction", 1.0))
+
+    prev_reset_dt = _parse_iso(prev_reset)
+    cur_reset_dt = _parse_iso(cur_reset)
+
+    if prev_reset_dt is not None and cur_reset_dt is not None:
+        # Same 5h window (allow up to 60s clock skew) -> never treat upward jitter as a reset
+        return abs((cur_reset_dt - prev_reset_dt).total_seconds()) > 60.0
+
+    if prev_reset and not cur_reset:
+        # Window rolled back to 100% where server omits resetTime until first drop
+        return cur_rem >= 0.999 and prev_low_water < 0.995
+
+    if not prev_reset and cur_reset:
+        # Going from 100% (empty resetTime) to <100% (populated resetTime) is initial drop, not reset
+        return False
+
+    # Neither has resetTime: only treat a large (>15%) jump as a reset
+    return cur_rem > prev_low_water + 0.15
+
+
 def record_snapshot(
     event: str = "hook",
     trigger_cid: str = "",
@@ -818,7 +906,7 @@ def record_snapshot(
             return {"ok": True, "skipped": "cooldown", "ageSec": round(age, 2)}
 
     # Single-flight cross-process fetch lock so at most one `agy usage --json` runs at a time
-    fetch_fd = _acquire_file_lock(FETCH_LOCK_FILE, timeout_s=0.1 if event != "Stop" else 2.0, stale_s=25.0)
+    fetch_fd = _acquire_file_lock(FETCH_LOCK_FILE, timeout_s=12.0 if event == "Stop" else 0.25, stale_s=25.0)
     if fetch_fd is None:
         return {"ok": False, "reason": "fetch_in_flight"}
 
@@ -846,18 +934,23 @@ def record_snapshot(
             for bname, cur_b in live["buckets"].items():
                 prev_b = buckets_state.get(bname)
                 if prev_b is not None:
-                    pdt = _parse_iso(str(prev_b.get("ts") or ""))
+                    pdt = _parse_iso(str(prev_b.get("lowWaterTs") or prev_b.get("ts") or ""))
                     if pdt and (earliest_prev_dt is None or pdt < earliest_prev_dt):
                         earliest_prev_dt = pdt
-                    cur_rem = float(cur_b["remainingFraction"])
-                    prev_rem = float(prev_b.get("remainingFraction", 1.0))
-                    if str(cur_b.get("resetTime") or "") != str(prev_b.get("resetTime") or "") or (cur_rem > prev_rem + 0.0005):
+                    prev_low_water = float(prev_b.get("lowWaterFraction", prev_b.get("remainingFraction", 1.0)))
+                    if _is_window_reset(prev_b, cur_b, prev_low_water):
                         any_reset = True
                 wdt = _parse_iso(str(cur_b.get("windowStartIso") or ""))
                 if wdt and (earliest_win_dt is None or wdt < earliest_win_dt):
                     earliest_win_dt = wdt
 
-            scan_age_s = 1800.0 if any_reset else 900.0
+            base_age = 1800.0 if any_reset else 900.0
+            anchor_dt = earliest_win_dt if (any_reset and earliest_win_dt is not None) else earliest_prev_dt
+            if anchor_dt is not None:
+                needed_age = max(0.0, (now_utc - anchor_dt).total_seconds()) + 120.0
+                scan_age_s = max(base_age, min(18000.0, needed_age))
+            else:
+                scan_age_s = base_age
             transcripts = _discover_recent_transcripts(
                 trigger_cid=trigger_cid,
                 trigger_transcript=trigger_transcript,
@@ -869,7 +962,7 @@ def record_snapshot(
             tallies_by_bucket: dict[str, dict[str, dict[str, Any]]] = {b: {} for b in BUCKETS}
             for bname, cur_b in live["buckets"].items():
                 prev_b = buckets_state.get(bname)
-                prev_dt = _parse_iso(str((prev_b or {}).get("ts") or ""))
+                prev_dt = _parse_iso(str((prev_b or {}).get("lowWaterTs") or (prev_b or {}).get("ts") or ""))
                 after_dt = (prev_dt - timedelta(seconds=2)) if prev_dt else None
                 win_start_dt = _parse_iso(str(cur_b.get("windowStartIso") or ""))
                 for cid, tp in transcripts.items():
@@ -878,6 +971,7 @@ def record_snapshot(
 
             summary_events: list[dict[str, Any]] = []
             new_pure_recorded = False
+            settled_buckets: set[str] = set()
 
             for bname, cur_b in live["buckets"].items():
                 prev_b = buckets_state.get(bname)
@@ -885,26 +979,25 @@ def record_snapshot(
                 cur_reset = str(cur_b.get("resetTime") or "")
 
                 if prev_b is None:
+                    cur_b["lowWaterFraction"] = cur_rem
+                    cur_b["lowWaterTs"] = cur_b["ts"]
                     buckets_state[bname] = cur_b
+                    settled_buckets.add(bname)
                     continue
 
-                prev_rem = float(prev_b.get("remainingFraction", 1.0))
-                prev_reset = str(prev_b.get("resetTime") or "")
-                prev_dt = _parse_iso(str(prev_b.get("ts") or ""))
+                prev_low_water = float(prev_b.get("lowWaterFraction", prev_b.get("remainingFraction", 1.0)))
+                prev_low_water_ts = str(prev_b.get("lowWaterTs") or prev_b.get("ts") or "")
+                prev_dt = _parse_iso(prev_low_water_ts)
                 win_start_dt = _parse_iso(str(cur_b.get("windowStartIso") or ""))
 
-                # Treat empty resetTime -> non-empty resetTime (going from 100% to <100%) as same-start drop, not stale reset
-                is_reset = (
-                    (bool(prev_reset) and bool(cur_reset) and cur_reset != prev_reset)
-                    or (cur_rem > prev_rem + 0.0005)
-                )
+                is_reset = _is_window_reset(prev_b, cur_b, prev_low_water)
 
                 if is_reset:
                     delta_pct = max(0.0, (1.0 - cur_rem) * 100.0)
                     rem_before = 1.0
                 else:
-                    delta_pct = max(0.0, (prev_rem - cur_rem) * 100.0)
-                    rem_before = prev_rem
+                    delta_pct = max(0.0, (prev_low_water - cur_rem) * 100.0)
+                    rem_before = prev_low_water
 
                 gap_s = (now_utc - prev_dt).total_seconds() if prev_dt else 0.0
                 win_age_s = (now_utc - win_start_dt).total_seconds() if win_start_dt else gap_s
@@ -1029,13 +1122,26 @@ def record_snapshot(
                     }
                     _append_ledger(rec)
                     summary_events.append(rec)
+                    cur_b["lowWaterFraction"] = cur_rem
+                    cur_b["lowWaterTs"] = cur_b["ts"]
+                    settled_buckets.add(bname)
+                else:
+                    if is_reset:
+                        cur_b["lowWaterFraction"] = cur_rem
+                        cur_b["lowWaterTs"] = cur_b["ts"]
+                        settled_buckets.add(bname)
+                    else:
+                        # Same window, delayed billing or upward bounce above prev_low_water:
+                        # preserve low-water mark and defer cursor advance until net consumption settles
+                        cur_b["lowWaterFraction"] = prev_low_water
+                        cur_b["lowWaterTs"] = prev_low_water_ts
 
                 buckets_state[bname] = cur_b
 
-            # Advance cursors for all scanned transcripts
+            # Advance cursors only for buckets that settled a baseline, genuine reset, or net drop
             for cid in transcripts.keys():
                 c_entry = cursors.setdefault(cid, {})
-                for b in BUCKETS:
+                for b in settled_buckets:
                     cur_t = tallies_by_bucket[b].get(cid)
                     if cur_t is not None:
                         c_entry[b] = {
@@ -1062,6 +1168,189 @@ def record_snapshot(
             _release_file_lock(LOCK_FILE, fd)
     finally:
         _release_file_lock(FETCH_LOCK_FILE, fetch_fd)
+
+
+def repair_ledger_and_state() -> dict[str, Any]:
+    """Repair same-window false resets and bounce-inflated deltas in ledger and rebuild sessionMeasured."""
+    fd = _acquire_file_lock(LOCK_FILE, timeout_s=3.0, stale_s=12.0)
+    if fd is None:
+        return {"ok": False, "reason": "lock_busy"}
+
+    try:
+        if not LEDGER_FILE.is_file():
+            return {
+                "ok": True,
+                "beforeLines": 0,
+                "afterLines": 0,
+                "droppedLines": 0,
+                "rescaledLines": 0,
+                "windowLowWater": {},
+            }
+
+        raw_lines = LEDGER_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        before_lines = len(raw_lines)
+
+        # Track per-bucket replay state across chronological ledger entries
+        trackers: dict[str, dict[str, Any]] = {}
+        kept_rows: list[dict[str, Any]] = []
+        dropped_lines = 0
+        rescaled_lines = 0
+
+        for line in raw_lines:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                dropped_lines += 1
+                continue
+            if not isinstance(rec, dict):
+                dropped_lines += 1
+                continue
+
+            bname = str(rec.get("bucket") or "")
+            if not bname:
+                kept_rows.append(rec)
+                continue
+
+            cur_reset_str = str(rec.get("resetTime") or "").strip()
+            cur_reset_dt = _parse_iso(cur_reset_str)
+            rem_before = float(rec.get("remBefore", 1.0))
+            rem_after = float(rec.get("remAfter", 1.0))
+            ts = str(rec.get("ts") or "")
+            is_reset_flag = bool(rec.get("isReset"))
+
+            tr = trackers.get(bname)
+            same_window = False
+            if tr is not None:
+                prev_reset_dt = tr["reset_dt"]
+                prev_reset_str = tr["reset_str"]
+                if prev_reset_dt is not None and cur_reset_dt is not None:
+                    same_window = abs((cur_reset_dt - prev_reset_dt).total_seconds()) <= 60.0
+                elif not prev_reset_str and not cur_reset_str:
+                    same_window = not is_reset_flag
+
+            if tr is None or not same_window:
+                # Genuine first record of a new quota window
+                trackers[bname] = {
+                    "reset_dt": cur_reset_dt,
+                    "reset_str": cur_reset_str,
+                    "low_water": rem_after,
+                    "low_water_ts": ts,
+                }
+                kept_rows.append(rec)
+                continue
+
+            low_water = float(tr["low_water"])
+            if is_reset_flag:
+                # False reset triggered by upward bounce inside the same resetTime window
+                dropped_lines += 1
+                continue
+
+            if rem_after >= low_water - 1e-6:
+                # Bounce-back that did not drop below existing low-water mark
+                dropped_lines += 1
+                continue
+
+            if rem_before > low_water + 1e-6:
+                old_delta = float(rec.get("deltaPct") or 0.0)
+                new_delta = max(0.0, (low_water - rem_after) * 100.0)
+                scale = (new_delta / old_delta) if old_delta > 1e-9 else 0.0
+                rec["remBefore"] = round(low_water, 8)
+                rec["deltaPct"] = round(new_delta, 6)
+                for a in rec.get("attributed") or []:
+                    if isinstance(a, dict):
+                        a["pct"] = round(float(a.get("pct") or 0.0) * scale, 6)
+                rec["unattributedPct"] = round(float(rec.get("unattributedPct") or 0.0) * scale, 6)
+                rescaled_lines += 1
+
+            tr["low_water"] = rem_after
+            tr["low_water_ts"] = ts
+            kept_rows.append(rec)
+
+        # Atomically rewrite LEDGER_FILE
+        content = "\n".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) for r in kept_rows)
+        if content:
+            content += "\n"
+        _atomic_replace_text(LEDGER_FILE, content)
+
+        # Rebuild sessionMeasured and lowWaterFraction in STATE_FILE
+        st = load_state()
+        rebuilt_measured: dict[str, dict[str, Any]] = {}
+        for rec in kept_rows:
+            bname = str(rec.get("bucket") or "")
+            if not bname:
+                continue
+            ts = str(rec.get("ts") or "")
+            for a in rec.get("attributed") or []:
+                if not isinstance(a, dict):
+                    continue
+                cid = str(a.get("cid") or "")
+                if not cid:
+                    continue
+                sm = rebuilt_measured.setdefault(cid, {}).setdefault(
+                    bname,
+                    {
+                        "pct": 0.0,
+                        "samples": 0,
+                        "pureSamples": 0,
+                        "in": 0,
+                        "cache": 0,
+                        "out": 0,
+                        "steps": 0,
+                        "lastTs": "",
+                    },
+                )
+                sm["pct"] = round(float(sm["pct"]) + float(a.get("pct") or 0.0), 6)
+                sm["samples"] = int(sm["samples"]) + 1
+                if a.get("pure"):
+                    sm["pureSamples"] = int(sm["pureSamples"]) + 1
+                sm["in"] = int(sm["in"]) + int(a.get("in") or 0)
+                sm["cache"] = int(sm["cache"]) + int(a.get("cache") or 0)
+                sm["out"] = int(sm["out"]) + int(a.get("out") or 0)
+                sm["steps"] = int(sm["steps"]) + int(a.get("steps") or 0)
+                sm["lastTs"] = ts
+
+        st["sessionMeasured"] = rebuilt_measured
+
+        window_low_water: dict[str, float] = {}
+        buckets_state = st.get("buckets") or {}
+        for bname, tr in trackers.items():
+            lw = float(tr["low_water"])
+            lw_ts = str(tr["low_water_ts"] or "")
+            window_low_water[bname] = round(lw, 8)
+            b_state = buckets_state.get(bname)
+            if isinstance(b_state, dict):
+                b_reset_dt = _parse_iso(str(b_state.get("resetTime") or "").strip())
+                t_reset_dt = tr["reset_dt"]
+                same_b_win = (
+                    b_reset_dt is not None
+                    and t_reset_dt is not None
+                    and abs((b_reset_dt - t_reset_dt).total_seconds()) <= 60.0
+                )
+                if same_b_win:
+                    b_rem = float(b_state.get("remainingFraction", 1.0))
+                    if lw <= b_rem:
+                        b_state["lowWaterFraction"] = round(lw, 8)
+                        b_state["lowWaterTs"] = lw_ts
+                    else:
+                        b_state["lowWaterFraction"] = round(b_rem, 8)
+                        b_state["lowWaterTs"] = str(b_state.get("ts") or "")
+                        window_low_water[bname] = round(b_rem, 8)
+
+        _save_json_atomic(STATE_FILE, st)
+        refit_calibration_from_ledger()
+
+        return {
+            "ok": True,
+            "beforeLines": before_lines,
+            "afterLines": len(kept_rows),
+            "droppedLines": dropped_lines,
+            "rescaledLines": rescaled_lines,
+            "windowLowWater": window_low_water,
+        }
+    finally:
+        _release_file_lock(LOCK_FILE, fd)
 
 
 def trigger_background_snapshot(
